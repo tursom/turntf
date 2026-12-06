@@ -248,6 +248,7 @@ func (m *Manager) meshStatusSnapshot() app.ClusterMeshStatus {
 	for _, adj := range runtime.Adjacencies() {
 		item := app.ClusterMeshAdjacency{RemoteNodeID: adj.RemoteNodeID, Transport: meshTransportLabel(adj.Transport), Inbound: adj.Inbound, Established: adj.Established, RTTMs: adj.RTTMs, JitterMs: adj.JitterMs}
 		item.ProbeIntervalMs = adj.ProbeIntervalMs
+		item.TCPLossEWMA = adj.TCPLossEWMA
 		if t := adj.TCP; t != nil {
 			item.TCP = &app.ClusterMeshTCPInfo{Congestion: t.Congestion, RTTUs: t.RTTMicros, RTTVarUs: t.RTTVarMicros, MinRTTUs: t.MinRTTMicros, SndCwnd: t.SndCwnd, SndMSS: t.SndMSS, Unacked: t.Unacked, NotSentBytes: t.NotSentBytes, BytesSent: t.BytesSent, BytesRetrans: t.BytesRetrans, SegsOut: t.SegsOut, TotalRetrans: t.TotalRetrans, DeliveryRateBps: t.DeliveryRateBps, PacingRateBps: t.PacingRateBps}
 		}
@@ -301,6 +302,7 @@ func (m *Manager) meshStatusSnapshot() app.ClusterMeshStatus {
 	metrics := m.meshMetricsSnapshot()
 	status.Metrics.WireTraffic = metrics.WireTraffic
 	status.Metrics.DialFailures = metrics.DialFailures
+	status.Metrics.StreamHandoversTotal = runtime.StreamHandoversSnapshot()
 	for _, sample := range metrics.ForwardedPackets {
 		status.Metrics.ForwardedPackets = append(status.Metrics.ForwardedPackets, app.ClusterMeshMetricSample(sample))
 	}
@@ -322,6 +324,7 @@ func (m *Manager) meshStatusSnapshot() app.ClusterMeshStatus {
 		mesh.TrafficTransientInteractive,
 		mesh.TrafficReplicationStream,
 		mesh.TrafficSnapshotBulk,
+		mesh.TrafficPointToPointStream,
 	}
 	for destinationNodeID := range snapshot.Nodes {
 		if destinationNodeID <= 0 || destinationNodeID == m.cfg.NodeID {

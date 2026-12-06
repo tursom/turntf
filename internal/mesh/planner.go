@@ -52,9 +52,11 @@ func NewPlanner(localNodeID int64) *Planner {
 //  1. 初始化多源起点：如指定了入站传输，则仅从该传输的本地状态开始；
 //     否则从所有 OutboundEnabled = true 的本地传输开始。
 //  2. 使用优先队列按代价-桥接-中继-跳数顺序扩展状态。
-//  3. 每次从队列中取出最优状态，若已到达目标节点则立即返回 RouteDecision。
+//  3. 每次从队列中取出最优状态，若已到达目标节点则得到全局最优路径。
 //  4. 扩展：沿出站链路生成相邻状态转移，超出发送节点的中转限制时停止扩展。
 //  5. 跨传输桥接：若当前节点启用了桥接且流量类别允许，生成桥接转移。
+//  6. 本地发起且有 TCP 直连时，独立搜索纯 TCP 子图；仅当多跳显著更优时绕行，
+//     否则保留直连 TCP 优先于 WSS、桥接和中继的策略。
 //
 // 返回路由决策与是否可达。不可达时 ok 为 false。
 func (p *Planner) Compute(snapshot TopologySnapshot, destinationNodeID int64, trafficClass TrafficClass, ingressTransport TransportKind) (RouteDecision, bool) {
@@ -65,28 +67,6 @@ func (p *Planner) Compute(snapshot TopologySnapshot, destinationNodeID int64, tr
 	localNode, ok := snapshot.Node(p.localNodeID)
 	if !ok {
 		return RouteDecision{}, false
-	}
-
-	// 仅本地发起且目标 TCP 直连已建立时强制优先；其他路径继续走原有规划，
-	// 避免 WSS-only 目标的复制流因第一跳选 TCP 而落入禁止跨传输桥接的死路。
-	if ingressTransport == TransportUnspecified {
-		if cap := localNode.TransportCaps[TransportTCPMTLS]; cap != nil && cap.OutboundEnabled {
-			var preferred plannerMeta
-			found := false
-			for _, link := range snapshot.outgoing(p.localNodeID, TransportTCPMTLS) {
-				if link.ToNodeID != destinationNodeID || !link.Established || link.PathClass != PathClassDirect {
-					continue
-				}
-				meta := plannerMeta{cost: link.CostMs + link.JitterMs, externalHops: 1, firstHopNode: destinationNodeID, firstTransport: TransportTCPMTLS}
-				if !found || betterMeta(meta, preferred) {
-					preferred = meta
-					found = true
-				}
-			}
-			if found {
-				return buildRouteDecision(destinationNodeID, snapshot.TopologyGeneration, preferred), true
-			}
-		}
 	}
 
 	// 构建初始状态：从本地节点所有启用了出站能力的传输（或指定入站传输）开始。
@@ -106,6 +86,49 @@ func (p *Planner) Compute(snapshot TopologySnapshot, destinationNodeID int64, tr
 		return RouteDecision{}, false
 	}
 
+	meta, found := p.shortestPath(snapshot, destinationNodeID, trafficClass, ingressTransport, starts, false)
+	if !found {
+		return RouteDecision{}, false
+	}
+	if ingressTransport == TransportUnspecified {
+		if cap := localNode.TransportCaps[TransportTCPMTLS]; cap != nil && cap.OutboundEnabled {
+			var directTCP plannerMeta
+			foundDirect := false
+			for _, link := range snapshot.outgoing(p.localNodeID, TransportTCPMTLS) {
+				if link.ToNodeID != destinationNodeID || !link.Established || link.PathClass != PathClassDirect {
+					continue
+				}
+				candidate := plannerMeta{cost: link.CostMs + link.JitterMs, externalHops: 1, firstHopNode: destinationNodeID, firstTransport: TransportTCPMTLS}
+				if !foundDirect || betterMeta(candidate, directTCP) {
+					directTCP = candidate
+					foundDirect = true
+				}
+			}
+			if foundDirect {
+				// 独立维护纯 TCP 子图的 best 表，防止便宜的 WSS/桥接/中继路径
+				// 在相同 (nodeID, TCP) 状态覆盖原生 TCP 路径，导致漏掉优质多跳。
+				tcpStarts := []plannerState{{nodeID: p.localNodeID, transport: TransportTCPMTLS}}
+				bestTCP, ok := p.shortestPath(snapshot, destinationNodeID, trafficClass, ingressTransport, tcpStarts, true)
+				meta = directTCP
+				if ok && bestTCP.externalHops > 1 && bestTCP.cost+directTCPMultiHopMargin(directTCP.cost) < directTCP.cost {
+					meta = bestTCP
+				}
+			}
+		}
+	}
+	return buildRouteDecision(destinationNodeID, snapshot.TopologyGeneration, meta), true
+}
+
+const directTCPMultiHopMinMarginMs int64 = 60
+
+// directTCPMultiHopMargin 保留少一跳直连的优势，抑制微小代价变化引起的绕行。
+func directTCPMultiHopMargin(directCost int64) int64 {
+	return max(directTCPMultiHopMinMarginMs, directCost/4)
+}
+
+// shortestPath 复用相同的代价与中转策略搜索；tcpOnly 时只保留无桥接、无中继的
+// TCP 转移，并在更新 best 前过滤，保证该搜索不受其他传输路径的状态合并影响。
+func (p *Planner) shortestPath(snapshot TopologySnapshot, destinationNodeID int64, trafficClass TrafficClass, ingressTransport TransportKind, starts []plannerState, tcpOnly bool) (plannerMeta, bool) {
 	// 多源 Dijkstra：从本地节点所有启用了出站的传输出发，在 (节点, 传输) 状态空间中搜索。
 	best := make(map[plannerState]plannerMeta)
 	pq := make(stateQueue, 0, len(starts))
@@ -128,10 +151,13 @@ func (p *Planner) Compute(snapshot TopologySnapshot, destinationNodeID int64, tr
 		}
 		// 到达目标节点（且不是本地节点自身）。
 		if item.state.nodeID == destinationNodeID && item.state.nodeID != p.localNodeID {
-			return buildRouteDecision(destinationNodeID, snapshot.TopologyGeneration, item.meta), true
+			return item.meta, true
 		}
 		transitions = p.expand(snapshot, destinationNodeID, trafficClass, ingressTransport, item.state, item.meta, transitions[:0])
 		for _, next := range transitions {
+			if tcpOnly && (next.state.transport != TransportTCPMTLS || next.meta.usedBridge || next.meta.usedRelay) {
+				continue
+			}
 			current, ok := best[next.state]
 			if !ok || betterMeta(next.meta, current) {
 				best[next.state] = next.meta
@@ -139,7 +165,7 @@ func (p *Planner) Compute(snapshot TopologySnapshot, destinationNodeID int64, tr
 			}
 		}
 	}
-	return RouteDecision{}, false
+	return plannerMeta{}, false
 }
 
 // transition 表示一次从当前状态到下一个状态的合法转移，包含转移后的状态和累计元数据。

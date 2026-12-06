@@ -30,6 +30,12 @@ type PacketSender interface {
 	SendPacket(ctx context.Context, nextHopNodeID int64, transport TransportKind, packet *ForwardedPacket) error
 }
 
+// transitStreamRouter 可为中转流提供逐 epoch 的出口物理亲和；其余流量
+// 和没有有效流标识的旧格式继续使用普通规划器。
+type transitStreamRouter interface {
+	pinTransitStream(packet *ForwardedPacket) (*RouteDecision, PacketSender, func(), error)
+}
+
 // LocalPacketHandler 处理目标为本地节点的转发数据包。
 // 如果未设置，本地投递将静默丢弃数据包。
 type LocalPacketHandler func(ctx context.Context, packet *ForwardedPacket) error
@@ -195,7 +201,17 @@ func NewEngine(
 // 在发送成功之前不标记去重，以便发送失败后可重试。
 // 可能返回 ErrDuplicatePacket、ErrNoRoute、ErrTTLExceeded 或 ErrLoopDetected。
 func (e *Engine) Forward(ctx context.Context, packet *ForwardedPacket) error {
-	return e.forward(ctx, packet, TransportUnspecified, true)
+	return e.forward(ctx, packet, TransportUnspecified, true, nil, nil)
+}
+
+// ForwardVia 固定本地流的第一跳，仍复用校验、TTL、去重和观测管道。
+// sender 必须使用已固定的物理连接；禁止按节点重新挑选平行连接。
+func (e *Engine) ForwardVia(ctx context.Context, packet *ForwardedPacket, decision RouteDecision, sender PacketSender) error {
+	if e == nil || packet == nil || packet.SourceNodeId != e.localNodeID || packet.LastHopNodeId != 0 ||
+		packet.TrafficClass != TrafficPointToPointStream || decision.DestinationNodeID != packet.TargetNodeId || sender == nil {
+		return ErrNoRoute
+	}
+	return e.forward(ctx, packet, TransportUnspecified, true, &decision, sender)
 }
 
 // HandleInbound 处理来自邻接节点的入站转发数据包。
@@ -203,7 +219,7 @@ func (e *Engine) Forward(ctx context.Context, packet *ForwardedPacket) error {
 // 与 Forward 的关键区别：入站数据包在管道开始时立即标记为已见，
 // 防止同一数据包从多个入站连接重复到达。
 func (e *Engine) HandleInbound(ctx context.Context, packet *ForwardedPacket) error {
-	err := e.forward(ctx, packet, packet.GetIngressTransport(), false)
+	err := e.forward(ctx, packet, packet.GetIngressTransport(), false, nil, nil)
 	if err != nil && e != nil && e.observer != nil && packet != nil {
 		reason := "delivery_error"
 		switch {
@@ -237,7 +253,7 @@ func (e *Engine) HandleInbound(ctx context.Context, packet *ForwardedPacket) err
 //  6. 回环检测：下一跳等于上一跳则丢弃
 //  7. 克隆数据包，更新 LastHop 和 TTL，出站标记去重后发送
 //  8. 发送失败时回滚去重标记，允许后续重试
-func (e *Engine) forward(ctx context.Context, packet *ForwardedPacket, ingress TransportKind, outbound bool) error {
+func (e *Engine) forward(ctx context.Context, packet *ForwardedPacket, ingress TransportKind, outbound bool, pinned *RouteDecision, sender PacketSender) error {
 	if e == nil || packet == nil {
 		return fmt.Errorf("mesh: forwarded packet cannot be nil")
 	}
@@ -290,7 +306,30 @@ func (e *Engine) forward(ctx context.Context, packet *ForwardedPacket, ingress T
 
 	// 使用最新拓扑快照计算路由。
 	snapshot := e.snapshotFn()
-	decision, ok := e.planner.Compute(snapshot, packet.TargetNodeId, packet.TrafficClass, ingress)
+	if !outbound && packet.TrafficClass == TrafficPointToPointStream {
+		if router, ok := e.sender.(transitStreamRouter); ok {
+			var release func()
+			var err error
+			pinned, sender, release, err = router.pinTransitStream(packet)
+			if err != nil {
+				if errors.Is(err, ErrNoRoute) {
+					e.observeNoPath(packet, snapshot.TopologyGeneration)
+				}
+				return err
+			}
+			if release != nil {
+				defer release()
+			}
+		}
+	}
+	var decision RouteDecision
+	ok := true
+	if pinned != nil {
+		decision = *pinned
+		decision.TopologyGeneration = snapshot.TopologyGeneration
+	} else {
+		decision, ok = e.planner.Compute(snapshot, packet.TargetNodeId, packet.TrafficClass, ingress)
+	}
 	if !ok {
 		e.observeNoPath(packet, snapshot.TopologyGeneration)
 		return ErrNoRoute
@@ -306,19 +345,26 @@ func (e *Engine) forward(ctx context.Context, packet *ForwardedPacket, ingress T
 	loopAvoided := false
 	if packet.LastHopNodeId != 0 && (decision.NextHopNodeID != packet.TargetNodeId ||
 		decision.NextHopNodeID == packet.LastHopNodeId || decision.NextHopNodeID == packet.SourceNodeId) {
-		previousDecision := decision
-		filtered := TopologySnapshot{Nodes: snapshot.Nodes, TopologyGeneration: snapshot.TopologyGeneration}
-		filtered.Links = make([]LinkState, 0, len(snapshot.Links))
-		for _, link := range snapshot.Links {
-			if link.ToNodeID != packet.LastHopNodeId && link.ToNodeID != packet.SourceNodeId {
-				filtered.Links = append(filtered.Links, link)
+		if pinned != nil {
+			// 已固定的出口不能为绕环而在同 epoch 中悄悄重选物理路径。
+			if decision.NextHopNodeID == packet.LastHopNodeId || decision.NextHopNodeID == packet.SourceNodeId {
+				return ErrLoopDetected
 			}
+		} else {
+			previousDecision := decision
+			filtered := TopologySnapshot{Nodes: snapshot.Nodes, TopologyGeneration: snapshot.TopologyGeneration}
+			filtered.Links = make([]LinkState, 0, len(snapshot.Links))
+			for _, link := range snapshot.Links {
+				if link.ToNodeID != packet.LastHopNodeId && link.ToNodeID != packet.SourceNodeId {
+					filtered.Links = append(filtered.Links, link)
+				}
+			}
+			decision, ok = e.planner.Compute(filtered, packet.TargetNodeId, packet.TrafficClass, ingress)
+			if !ok || decision.NextHopNodeID == packet.LastHopNodeId || decision.NextHopNodeID == packet.SourceNodeId || decision.NextHopNodeID == 0 || decision.OutboundTransport == TransportUnspecified {
+				return ErrLoopDetected
+			}
+			loopAvoided = decision.NextHopNodeID != previousDecision.NextHopNodeID || decision.OutboundTransport != previousDecision.OutboundTransport
 		}
-		decision, ok = e.planner.Compute(filtered, packet.TargetNodeId, packet.TrafficClass, ingress)
-		if !ok || decision.NextHopNodeID == packet.LastHopNodeId || decision.NextHopNodeID == packet.SourceNodeId || decision.NextHopNodeID == 0 || decision.OutboundTransport == TransportUnspecified {
-			return ErrLoopDetected
-		}
-		loopAvoided = decision.NextHopNodeID != previousDecision.NextHopNodeID || decision.OutboundTransport != previousDecision.OutboundTransport
 	}
 
 	next := cloneForwardedPacket(packet)
@@ -338,8 +384,11 @@ func (e *Engine) forward(ctx context.Context, packet *ForwardedPacket, ingress T
 	}
 
 	// 发送到下一跳。
+	if sender == nil {
+		sender = e.sender
+	}
 	started := time.Now()
-	if err := e.sender.SendPacket(ctx, decision.NextHopNodeID, decision.OutboundTransport, next); err != nil {
+	if err := sender.SendPacket(ctx, decision.NextHopNodeID, decision.OutboundTransport, next); err != nil {
 		// 发送失败时回滚去重标记，允许后续重试。
 		if outbound && seenMarked {
 			e.unmarkSeen(packet)

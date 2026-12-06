@@ -39,7 +39,7 @@ func (r *Runtime) probeInterval(adj *Adjacency, now time.Time) time.Duration {
 }
 
 func stableProbeLocked(adj *Adjacency) bool {
-	return adj.samples >= 8 && adj.sendFailures == 0 && !adj.probeDegraded && adj.jitterEWMA <= max(50, adj.rttEWMA/4)
+	return adj.samples >= 8 && adj.sendFailures == 0 && !adj.probeDegraded && adj.tcpLossEWMA < 0.03 && adj.jitterEWMA <= max(50, adj.rttEWMA/4)
 }
 
 func (r *Runtime) standbyProbeInterval(adj *Adjacency, now time.Time) time.Duration {

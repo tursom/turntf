@@ -106,13 +106,14 @@ type meshRoute struct {
 }
 
 type meshMetrics struct {
-	WireTraffic      []app.ClusterMeshWireTrafficSample `json:"wire_traffic,omitempty"`
-	DialFailures     map[string]uint64                  `json:"dial_failures,omitempty"`
-	ForwardedPackets []meshMetricSample                 `json:"forwarded_packets,omitempty"`
-	ForwardedBytes   []meshMetricSample                 `json:"forwarded_bytes,omitempty"`
-	RoutingNoPath    []meshMetricSample                 `json:"routing_no_path,omitempty"`
-	DecisionCost     []meshCostSample                   `json:"decision_cost,omitempty"`
-	BridgeForwards   []meshMetricSample                 `json:"bridge_forwards,omitempty"`
+	StreamHandoversTotal uint64                             `json:"stream_handovers_total,omitempty"`
+	WireTraffic          []app.ClusterMeshWireTrafficSample `json:"wire_traffic,omitempty"`
+	DialFailures         map[string]uint64                  `json:"dial_failures,omitempty"`
+	ForwardedPackets     []meshMetricSample                 `json:"forwarded_packets,omitempty"`
+	ForwardedBytes       []meshMetricSample                 `json:"forwarded_bytes,omitempty"`
+	RoutingNoPath        []meshMetricSample                 `json:"routing_no_path,omitempty"`
+	DecisionCost         []meshCostSample                   `json:"decision_cost,omitempty"`
+	BridgeForwards       []meshMetricSample                 `json:"bridge_forwards,omitempty"`
 }
 
 type meshMetricSample struct {
@@ -445,6 +446,9 @@ func (s *Service) Metrics(ctx context.Context) (string, error) {
 		writeMetricHelp(&buf, counter.name, "Native TCP mTLS transport counter.", "counter")
 		writeGauge(&buf, counter.name, map[string]string{"node_id": nodeIDLabel}, float64(counter.value))
 	}
+	writeMetricHelp(&buf, "turntf_mesh_stream_handover_total", "Mesh stream handovers triggered by sustained path degradation.", "counter")
+	writeCounter(&buf, "turntf_mesh_stream_handover_total", map[string]string{"node_id": nodeIDLabel}, status.Mesh.Metrics.StreamHandoversTotal)
+	writeMeshTCPLossMetrics(&buf, nodeIDLabel, status.Mesh.Adjacencies)
 	writeMetricHelp(&buf, "turntf_mesh_wire_frames_total", "Mesh encoded frames grouped by envelope type, transport and direction.", "counter")
 	for _, sample := range status.Mesh.Metrics.WireTraffic {
 		writeCounter(&buf, "turntf_mesh_wire_frames_total", map[string]string{
@@ -742,6 +746,7 @@ func meshStatusFromCluster(status app.ClusterMeshStatus) meshStatus {
 		TopologyGeneration: status.TopologyGeneration,
 		Adjacencies:        status.Adjacencies,
 	}
+	out.Metrics.StreamHandoversTotal = status.Metrics.StreamHandoversTotal
 	out.Metrics.WireTraffic = append([]app.ClusterMeshWireTrafficSample(nil), status.Metrics.WireTraffic...)
 	if status.Metrics.DialFailures != nil {
 		out.Metrics.DialFailures = make(map[string]uint64, len(status.Metrics.DialFailures))
@@ -859,6 +864,41 @@ func boolGauge(value bool) float64 {
 		return 1
 	}
 	return 0
+}
+
+// writeMeshTCPLossMetrics 聚合可能具有相同远端、传输和方向的平行连接，避免产生重复
+// Prometheus label set。保留该组最差的重传信号，单条连接仍可在 status 查看。
+func writeMeshTCPLossMetrics(buf *bytes.Buffer, nodeID string, adjacencies []app.ClusterMeshAdjacency) {
+	writeMetricHelp(buf, "turntf_mesh_tcp_loss_ewma", "Maximum Mesh adjacency TCP retransmitted byte ratio EWMA per peer, transport and direction.", "gauge")
+	type key struct {
+		remote    int64
+		transport string
+		inbound   bool
+	}
+	values := make(map[key]float64)
+	var keys []key
+	for _, adj := range adjacencies {
+		k := key{adj.RemoteNodeID, adj.Transport, adj.Inbound}
+		if _, exists := values[k]; !exists {
+			keys = append(keys, k)
+		}
+		values[k] = max(values[k], adj.TCPLossEWMA)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].remote != keys[j].remote {
+			return keys[i].remote < keys[j].remote
+		}
+		if keys[i].transport != keys[j].transport {
+			return keys[i].transport < keys[j].transport
+		}
+		return !keys[i].inbound && keys[j].inbound
+	})
+	for _, k := range keys {
+		writeGauge(buf, "turntf_mesh_tcp_loss_ewma", map[string]string{
+			"node_id": nodeID, "remote_node_id": strconv.FormatInt(k.remote, 10),
+			"transport": k.transport, "inbound": strconv.FormatBool(k.inbound),
+		}, values[k])
+	}
 }
 
 // writeMetricHelp 写入 Prometheus HELP 和 TYPE 注释行。

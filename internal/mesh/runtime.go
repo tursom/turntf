@@ -273,6 +273,9 @@ type RuntimeOptions struct {
 	LivenessTimeout time.Duration
 	// TopologyPublishPeriod 拓扑公告定期发布周期间隔，默认 300 秒。
 	TopologyPublishPeriod time.Duration
+	// StreamHandoverHold 和 StreamHandoverCooldown 控制持续劣化流的主动交接，默认 15s / 60s。
+	StreamHandoverHold     time.Duration
+	StreamHandoverCooldown time.Duration
 	// Now 时间获取函数，用于测试时注入固定时间。
 	Now func() time.Time
 }
@@ -315,10 +318,13 @@ type Runtime struct {
 	maxDialRetryInterval       time.Duration
 	steadyPrimaryProbeInterval time.Duration
 	steadyStandbyProbeInterval time.Duration
-	pingInterval               time.Duration    // 心跳探测间隔
-	livenessTimeout            time.Duration    // 探测响应超时，超过后关闭半开邻接
-	topologyPublishPeriod      time.Duration    // 拓扑公告定期发布周期
-	qualityPublishPeriod       time.Duration    // 普通 RTT/jitter 变化的合并周期
+	pingInterval               time.Duration // 心跳探测间隔
+	livenessTimeout            time.Duration // 探测响应超时，超过后关闭半开邻接
+	topologyPublishPeriod      time.Duration // 拓扑公告定期发布周期
+	qualityPublishPeriod       time.Duration // 普通 RTT/jitter 变化的合并周期
+	lastFastQualityPublish     time.Time     // mu: 严重质量变化的快速发布冷却。
+	streamHandoverHold         time.Duration
+	streamHandoverCooldown     time.Duration
 	now                        func() time.Time // 时间获取函数（可注入）
 
 	// ---- 传输适配器 ----
@@ -339,12 +345,14 @@ type Runtime struct {
 	adjByConn  map[TransportConn]*Adjacency                  // 按连接对象索引的邻接表
 	adjByKey   map[adjacencyKey]map[TransportConn]*Adjacency // 按（节点ID+传输+提示）索引的邻接表
 	adjByRoute map[routeAdjacencyKey][]*Adjacency            // 按（节点ID+传输）索引的路由候选列表
-	// directStreamAffinity pins one logical stream epoch to one physical
-	// adjacency. It remains present after adjacency loss so the epoch fails
-	// instead of silently moving to another path. A healthy pin may move to a
-	// cheaper adjacency only while every ordered frame it carried has been
-	// acknowledged by the remote endpoint, so no frame can overtake another.
-	directStreamAffinity map[directStreamAffinityKey]directStreamAffinityEntry
+	// directStreamAffinity 固定每个流 epoch 的直连或多跳第一跳物理连接。
+	// 只有所有有序帧均被确认后才能重选；失联或主动交接要求推进 epoch。
+	directStreamAffinity  map[directStreamAffinityKey]directStreamAffinityEntry
+	transitStreamAffinity map[transitStreamAffinityKey]transitStreamAffinityEntry
+	transitLifecycle      transitStreamLifecycle // mu: admission 驱动的有界回收状态。
+	lastStreamHandover    map[directStreamAffinityKey]time.Time
+	nextHandoverSweep     time.Time
+	streamHandovers       atomic.Uint64
 
 	// ---- 生成号与拓扑 ----
 	generation        uint64                         // 本地当前生成号（每次拓扑变更递增）
@@ -389,8 +397,19 @@ type directStreamAffinityKey struct {
 
 type directStreamAffinityEntry struct {
 	epoch uint64
-	// A nil adjacency pins this epoch to the forwarding path selected by Open.
-	adj *Adjacency
+	// adj 是直连路径；多跳路径另行固定第一跳物理连接，不能仅固定节点/传输，
+	// 否则同节点的平行连接也可能让在途帧乱序。
+	adj             *Adjacency
+	pinnedAdj       *Adjacency
+	pinnedNextHop   int64
+	pinnedTransport TransportKind
+	pinnedCost      int64
+	pinnedAt        time.Time
+	degradedSince   time.Time
+	// 交接后保留旧 epoch 墓碑，排队中的旧 Data 不能重新创建亲和路径。
+	handoverRequired bool
+	// 源端已授权回收此 epoch 的旧中转，重新进入多跳前必须 Resume。
+	transitReclaimed bool
 	// Ordered frames this node sent for the epoch and the remote endpoint's
 	// acknowledgements of them. Only Open, Resume and Data need ordering;
 	// OpenAck and cumulative Ack tolerate reordering.
@@ -469,6 +488,15 @@ type Adjacency struct {
 	activity     atomic.Uint64 // 收发的 stream/转发与读取字节累计，用于判断探测期间是否空闲
 	pingActivity uint64        // 当前探测发出时的 activity 快照
 	spikeEWMA    float64       // 空闲探测中 RTT 尖峰（多为丢包重传）比例的 EWMA
+
+	tcpSampleInitialized bool
+	lastTCPBytesSent     uint64
+	lastTCPBytesRetrans  uint64
+	lastTCPSampleAt      time.Time
+	tcpLossEWMA          float64
+	tcpQueueEWMA         float64
+	lastTCPActivity      uint64
+	lastTCPReadAt        time.Time
 }
 
 // observeIdleProbeLocked requires adj.mu and a minimum RTT that already
@@ -615,6 +643,12 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 	if publishPeriod <= 0 {
 		publishPeriod = 300 * time.Second
 	}
+	if opts.StreamHandoverHold <= 0 {
+		opts.StreamHandoverHold = 15 * time.Second
+	}
+	if opts.StreamHandoverCooldown <= 0 {
+		opts.StreamHandoverCooldown = 60 * time.Second
+	}
 	now := opts.Now
 	if now == nil {
 		now = func() time.Time { return time.Now().UTC() }
@@ -671,6 +705,8 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		livenessTimeout:            livenessTimeout,
 		topologyPublishPeriod:      publishPeriod,
 		qualityPublishPeriod:       30 * time.Second,
+		streamHandoverHold:         opts.StreamHandoverHold,
+		streamHandoverCooldown:     opts.StreamHandoverCooldown,
 		now:                        now,
 		adapters:                   opts.Adapters,
 		adapterByKnd:               adapterByKnd,
@@ -678,6 +714,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		adjByKey:                   make(map[adjacencyKey]map[TransportConn]*Adjacency),
 		adjByRoute:                 make(map[routeAdjacencyKey][]*Adjacency),
 		directStreamAffinity:       make(map[directStreamAffinityKey]directStreamAffinityEntry),
+		lastStreamHandover:         make(map[directStreamAffinityKey]time.Time),
 		knownGeneration:            make(map[int64]uint64),
 		knownRuntimeEpoch:          make(map[int64]uint64),
 		seenFlood:                  make(map[floodKey]struct{}),
@@ -836,33 +873,33 @@ func (r *Runtime) RouteEnvelope(ctx context.Context, targetNodeID int64, envelop
 	if r.engine == nil {
 		return ErrRuntimeClosed
 	}
+	var streamPath *directStreamAffinityEntry
 	if trafficClass == TrafficPointToPointStream {
 		frame := envelope.GetStreamFrame()
 		if frame != nil && len(frame.StreamId) == 16 && frame.Kind >= streamFrameKindOpen && frame.Kind <= streamFrameKindClose {
 			key := directStreamAffinityKey{targetNodeID: targetNodeID, streamID: string(frame.StreamId)}
-			if frame.Kind == streamFrameKindClose {
-				defer r.clearDirectStreamAffinity(key, frame.Epoch)
-			}
-			adj, err := r.directStreamAdjacency(key, frame)
+			path, err := r.directStreamPath(key, frame)
 			if err != nil {
 				return err
 			}
-			if adj != nil {
-				return r.sendEnvelopeCtx(ctx, adj.Conn, envelope, r.helloTimeout)
+			if frame.Kind == streamFrameKindClose {
+				defer r.clearDirectStreamAffinity(key, frame.Epoch)
 			}
+			if path.adj != nil {
+				return r.sendEnvelopeCtx(ctx, path.adj.Conn, envelope, r.helloTimeout)
+			}
+			streamPath = &path
 		} else if adj := r.bestDirectAdjacency(targetNodeID); adj != nil {
 			// Legacy stream envelopes have no affinity key; preserve compatibility.
-			return r.sendEnvelopeCtx(ctx, adj.Conn, envelope, r.helloTimeout)
-		}
-	} else if trafficClass == TrafficConsensus {
-		// Direct paths avoid stale forwarding routes during convergence. A WSS
-		// adjacency may be slower than the planned transit path (for example,
-		// through a CDN), so use it directly only when the planner selects it or
-		// has no route yet. All admitted mesh-v1alpha4 peers support bare frames.
-		if adj := r.bestDirectAdjacency(targetNodeID); adj != nil {
-			if adj.Transport != TransportWebSocket {
+			decision, routed := r.DescribeRoute(targetNodeID, TrafficPointToPointStream)
+			if !routed || (decision.NextHopNodeID == targetNodeID && decision.OutboundTransport == adj.Transport) {
 				return r.sendEnvelopeCtx(ctx, adj.Conn, envelope, r.helloTimeout)
 			}
+		}
+	} else if trafficClass == TrafficConsensus {
+		// 启动阶段可用已建立直连兜底；有拓扑后遵循规划器，让明显更优的
+		// 原生 TCP 多跳也能承载共识流量。健康 TCP 优先级仍由 Planner 保护。
+		if adj := r.bestDirectAdjacency(targetNodeID); adj != nil {
 			decision, routed := r.DescribeRoute(targetNodeID, TrafficConsensus)
 			if !routed ||
 				(decision.NextHopNodeID == targetNodeID && decision.OutboundTransport == adj.Transport) {
@@ -886,7 +923,7 @@ func (r *Runtime) RouteEnvelope(ctx context.Context, targetNodeID int64, envelop
 	// This packet is created here and cannot be observed by the caller, so it
 	// can enter the engine directly. ForwardPacket keeps its defensive clone
 	// for externally supplied packets.
-	return r.engine.Forward(ctx, &ForwardedPacket{
+	packet := &ForwardedPacket{
 		PacketId:           r.packetID.Add(1),
 		SourceNodeId:       r.localNodeID,
 		SourceRuntimeEpoch: r.localRuntimeEpoch,
@@ -895,7 +932,13 @@ func (r *Runtime) RouteEnvelope(ctx context.Context, targetNodeID int64, envelop
 		TtlHops:            DefaultTTLHops,
 		Payload:            payload,
 		TraceIds:           traceIDsForEnvelope(envelope),
-	})
+	}
+	if streamPath != nil {
+		decision := RouteDecision{DestinationNodeID: targetNodeID, NextHopNodeID: streamPath.pinnedNextHop,
+			OutboundTransport: streamPath.pinnedTransport, PathClass: PathClassSameTransportForward, EstimatedCost: streamPath.pinnedCost}
+		return r.engine.ForwardVia(ctx, packet, decision, pinnedStreamSender{runtime: r, adj: streamPath.pinnedAdj})
+	}
+	return r.engine.Forward(ctx, packet)
 }
 
 func traceIDsForEnvelope(envelope *ClusterEnvelope) []string {
@@ -981,7 +1024,7 @@ func (r *Runtime) adjacencyCostLocked(adj *Adjacency, now time.Time) int64 {
 // adjacencyPenaltyLocked is the transient-failure part of the adjacency cost.
 // The caller holds adj.mu.
 func (r *Runtime) adjacencyPenaltyLocked(adj *Adjacency, now time.Time) int64 {
-	var cost int64
+	cost := tcpLossPenaltyLocked(adj)
 	if adj.sendFailures >= 2 {
 		failures := int64(adj.sendFailures - 1)
 		if failures > 3 {
@@ -1123,111 +1166,11 @@ func (r *Runtime) bestDirectAdjacencyLocked(targetNodeID int64) *Adjacency {
 	return best
 }
 
-// directStreamAdjacency returns the adjacency pinned to this logical stream
-// epoch. Resume and its Ack response may advance an existing affinity; all
-// other frames must match the pinned epoch exactly.
-func (r *Runtime) directStreamAdjacency(key directStreamAffinityKey, frame *StreamFrame) (*Adjacency, error) {
-	var decision RouteDecision
-	var directRoute bool
-	if r.planner != nil {
-		decision, directRoute = r.planner.Compute(r.store.Snapshot(), key.targetNodeID, TrafficPointToPointStream, TransportUnspecified)
-		directRoute = directRoute && decision.NextHopNodeID == key.targetNodeID
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.closed {
-		return nil, ErrRuntimeClosed
-	}
-
-	entry, exists := r.directStreamAffinity[key]
-	canAdvanceEpoch := frame.Kind == streamFrameKindResume || frame.Kind == streamFrameKindAck
-	if exists && canAdvanceEpoch && frame.Epoch > entry.epoch {
-		delete(r.directStreamAffinity, key)
-		exists = false
-	}
-	if exists {
-		if entry.epoch != frame.Epoch {
-			return nil, fmt.Errorf("mesh: direct stream path epoch %d does not match affinity epoch %d: %w", frame.Epoch, entry.epoch, ErrNoRoute)
-		}
-		if entry.adj != nil {
-			entry.adj.mu.Lock()
-			established := entry.adj.established
-			entry.adj.mu.Unlock()
-			if !established {
-				return nil, fmt.Errorf("mesh: direct stream affinity is no longer established: %w", ErrNoRoute)
-			}
-		}
-		if r.directStreamMayReselect(frame.Kind) && entry.quiescent() {
-			if better := r.cheaperDirectStreamAdjacencyLocked(entry.adj, key.targetNodeID, decision, directRoute); better != nil {
-				entry.adj = better
-			}
-		}
-		recordDirectStreamSend(&entry, frame)
-		r.directStreamAffinity[key] = entry
-		return entry.adj, nil
-	}
-
-	if len(r.directStreamAffinity) >= directStreamAffinityLimit {
-		return nil, fmt.Errorf("mesh: direct stream affinity capacity reached: %w", ErrNoRoute)
-	}
-	entry = directStreamAffinityEntry{epoch: frame.Epoch, adj: r.selectDirectStreamAdjacencyLocked(key.targetNodeID, decision, directRoute)}
-	if frame.Kind == streamFrameKindResume {
-		// Data after Resume restarts at the resumed offset; earlier bytes are
-		// either acknowledged or retransmitted in this epoch.
-		entry.sentEnd, entry.ackedEnd = frame.Offset, frame.Offset
-	}
-	recordDirectStreamSend(&entry, frame)
-	r.directStreamAffinity[key] = entry
-	return entry.adj, nil
-}
-
-// selectDirectStreamAdjacencyLocked requires r.mu. A nil result keeps the
-// stream on the forwarding path.
-func (r *Runtime) selectDirectStreamAdjacencyLocked(targetNodeID int64, decision RouteDecision, directRoute bool) *Adjacency {
-	if directRoute {
-		if decision.OutboundTransport == TransportUnspecified {
-			return nil
-		}
-		return r.bestDirectStreamAdjacencyLocked(targetNodeID, decision.OutboundTransport)
-	}
-	// A directly registered adjacency may precede its topology snapshot
-	// during startup. Preserve the established direct path in that window.
-	return r.bestDirectStreamAdjacencyLocked(targetNodeID, TransportUnspecified)
-}
-
 // directStreamMayReselect reports whether a frame of this kind may start on a
 // new adjacency once the epoch is quiescent. Open and Resume define the pin;
 // Close keeps it so the terminal frame follows the last data path.
 func (r *Runtime) directStreamMayReselect(kind uint32) bool {
 	return kind == streamFrameKindData || kind == streamFrameKindAck || kind == streamFrameKindOpenAck
-}
-
-// cheaperDirectStreamAdjacencyLocked requires r.mu. It returns a different
-// established direct adjacency only when it clearly beats the current pin; a
-// forwarding pin moves to any direct adjacency the planner now selects.
-func (r *Runtime) cheaperDirectStreamAdjacencyLocked(current *Adjacency, targetNodeID int64, decision RouteDecision, directRoute bool) *Adjacency {
-	candidate := r.selectDirectStreamAdjacencyLocked(targetNodeID, decision, directRoute)
-	if candidate == nil || candidate == current {
-		return nil
-	}
-	if current == nil {
-		return candidate
-	}
-	now := time.Now()
-	current.mu.Lock()
-	currentScore := r.directStreamScoreLocked(current, now)
-	current.mu.Unlock()
-	candidate.mu.Lock()
-	candidateScore := r.directStreamScoreLocked(candidate, now)
-	candidate.mu.Unlock()
-	margin := int64(directStreamReselectMarginMillis)
-	if currentScore/5 > margin {
-		margin = currentScore / 5
-	}
-	if candidateScore+margin >= currentScore {
-		return nil
-	}
-	return candidate
 }
 
 func recordDirectStreamSend(entry *directStreamAffinityEntry, frame *StreamFrame) {
@@ -1243,13 +1186,20 @@ func recordDirectStreamSend(entry *directStreamAffinityEntry, frame *StreamFrame
 	}
 }
 
-// observeInboundStreamFrame records the remote endpoint's acknowledgements of
-// frames this node sent, which makes the stream eligible for reselection.
+// observeInboundStreamFrame 记录累计确认，并在对端单向 Close 时清理反向
+// source affinity，使不再经过本节点的反向中转也能从源端获得退休证明。
 func (r *Runtime) observeInboundStreamFrame(sourceNodeID int64, frame *StreamFrame) {
-	if frame == nil || len(frame.StreamId) != 16 || (frame.Kind != streamFrameKindOpenAck && frame.Kind != streamFrameKindAck) {
+	if frame == nil || len(frame.StreamId) != 16 {
 		return
 	}
 	key := directStreamAffinityKey{targetNodeID: sourceNodeID, streamID: string(frame.StreamId)}
+	if frame.Kind == streamFrameKindClose {
+		r.clearDirectStreamAffinity(key, frame.Epoch)
+		return
+	}
+	if frame.Kind != streamFrameKindOpenAck && frame.Kind != streamFrameKindAck {
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	entry, ok := r.directStreamAffinity[key]
@@ -1291,6 +1241,9 @@ func (r *Runtime) handleLocalForwardedPacket(ctx context.Context, packet *Forwar
 		}
 		if frame := envelope.GetStreamFrame(); frame != nil {
 			r.observeInboundStreamFrame(packet.SourceNodeId, frame)
+		}
+		if handled, err := r.handleStreamLifecycleQuery(ctx, packet, envelope); handled {
+			return err
 		}
 		if r.envelopeHandler != nil {
 			return r.envelopeHandler(ctx, packet, envelope)
@@ -1426,6 +1379,9 @@ func (r *Runtime) Close() error {
 	}
 	cancel := r.cancel
 	clear(r.directStreamAffinity)
+	clear(r.transitStreamAffinity)
+	clear(r.transitLifecycle.pending)
+	clear(r.lastStreamHandover)
 	conns := make([]TransportConn, 0, len(r.adjByConn))
 	for conn := range r.adjByConn {
 		conns = append(conns, conn)
@@ -1471,6 +1427,7 @@ type AdjacencySnapshot struct {
 	ProbeIntervalMs int64         // 最近一次探测使用的发送周期；响应期限不因此延长。
 	Established     bool          // 是否已建立
 	TCP             *TCPInfo      // 底层 TCP 内核统计；取不到时为 nil
+	TCPLossEWMA     float64       // 滑动窗口 TCP 重传字节比。
 }
 
 // snapshot 创建 Adjacency 状态的一份快照副本（带锁保护）。
@@ -1485,6 +1442,7 @@ func (a *Adjacency) snapshot() AdjacencySnapshot {
 	defer a.mu.Unlock()
 	return AdjacencySnapshot{
 		TCP:             tcp,
+		TCPLossEWMA:     a.tcpLossEWMA,
 		RemoteNodeID:    a.RemoteNodeID,
 		Transport:       a.Transport,
 		RemoteHint:      a.RemoteHint,
@@ -2049,10 +2007,13 @@ func (r *Runtime) dispatchEnvelope(ctx context.Context, adj *Adjacency, envelope
 		body.ForwardedPacket.IngressTransport = adj.Transport
 		_ = r.engine.HandleInbound(ctx, body.ForwardedPacket)
 	case *ClusterEnvelope_StreamFrame:
-		if body.StreamFrame == nil || adj == nil || r.envelopeHandler == nil {
+		if body.StreamFrame == nil || adj == nil {
 			return
 		}
 		r.observeInboundStreamFrame(adj.RemoteNodeID, body.StreamFrame)
+		if r.envelopeHandler == nil {
+			return
+		}
 		_ = r.envelopeHandler(ctx, &ForwardedPacket{
 			SourceNodeId:     adj.RemoteNodeID,
 			TargetNodeId:     r.localNodeID,
@@ -2080,6 +2041,9 @@ func (r *Runtime) dispatchEnvelope(ctx context.Context, adj *Adjacency, envelope
 			SourceNodeId: adj.RemoteNodeID, TargetNodeId: r.localNodeID,
 			TrafficClass: r.classifier.Classify(envelope), LastHopNodeId: adj.RemoteNodeID,
 			IngressTransport: adj.Transport,
+		}
+		if handled, _ := r.handleStreamLifecycleQuery(ctx, packet, envelope); handled {
+			return
 		}
 		if r.envelopeHandler != nil {
 			_ = r.envelopeHandler(ctx, packet, envelope)
@@ -2466,6 +2430,7 @@ func (r *Runtime) adjacencyActive(adj *Adjacency) bool {
 // 用于测量链路 RTT 和 Jitter。发送前记录 Ping ID 和发送时间戳到
 // inlightPings 映射中，用于后续匹配响应和计算延迟。
 func (r *Runtime) sendPing(ctx context.Context, adj *Adjacency) {
+	r.sampleAdjacencyTCPQuality(adj, time.Now())
 	id := r.pingID.Add(1)
 	now := r.now().UnixMilli()
 	monotonicNow := time.Now()
@@ -2599,6 +2564,8 @@ func (r *Runtime) handleTimeSyncResponse(adj *Adjacency, resp *TimeSyncResponse)
 	}
 	jitter := int64(adj.jitterEWMA)
 	adj.mu.Unlock()
+	r.sampleAdjacencyTCPQuality(adj, time.Now())
+	r.maybeFastQualityPublish(adj, time.Now(), false)
 
 	r.refreshControlQueryFallback(adj.RemoteNodeID, time.Now())
 	if r.timeSyncObserver != nil {

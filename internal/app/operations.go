@@ -116,6 +116,8 @@ type ClusterMeshAdjacency struct {
 	JitterMs        int64               `json:"jitter_ms"`
 	ProbeIntervalMs int64               `json:"probe_interval_ms"`
 	TCP             *ClusterMeshTCPInfo `json:"tcp,omitempty"`
+	// TCPLossEWMA 是滑动窗口 TCP 重传字节比，范围为 [0, 1]。
+	TCPLossEWMA float64 `json:"tcp_loss_ewma,omitempty"`
 }
 
 // ClusterPresenceSyncStatus 为本进程在线状态控制消息计数；字节只统计
@@ -206,6 +208,8 @@ type ClusterMeshRoute struct {
 
 // ClusterMeshMetrics 包含 Mesh 网络的各类统计指标采样序列。
 type ClusterMeshMetrics struct {
+	// StreamHandoversTotal 是本进程因路径持续劣化而主动触发的流交接累计次数。
+	StreamHandoversTotal uint64 `json:"stream_handovers_total,omitempty"`
 	// WireTraffic 按信封类型、传输和方向累计的实际编码帧数及字节数。
 	WireTraffic []ClusterMeshWireTrafficSample
 	// DialFailures 按传输累计的拨号失败次数。

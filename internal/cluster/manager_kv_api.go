@@ -8,6 +8,15 @@ import (
 	"github.com/tursom/turntf/internal/kv"
 )
 
+// KVFSM exposes the local KV state source for internal read-only consumers.
+// It is unavailable when the manager is nil or KV consensus is disabled.
+func (m *Manager) KVFSM() *kv.FSM {
+	if m == nil || m.kvNode == nil {
+		return nil
+	}
+	return m.kvNode.FSM()
+}
+
 func (m *Manager) KVWatch(principal kv.Principal, database, prefix string) (kv.Watch, error) {
 	if m == nil || m.kvNode == nil {
 		return kv.Watch{}, errors.New("kv: consensus is disabled")

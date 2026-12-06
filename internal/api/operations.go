@@ -11,6 +11,7 @@ import (
 
 	"github.com/tursom/turntf/internal/app"
 	"github.com/tursom/turntf/internal/clock"
+	"github.com/tursom/turntf/internal/dns"
 	"github.com/tursom/turntf/internal/store"
 )
 
@@ -59,6 +60,7 @@ type operationsStatus struct {
 	EventLogTrim         eventLogTrimStatus   `json:"event_log_trim"`
 	Projection           projectionStatus     `json:"projection"`
 	Discovery            discoveryStatus      `json:"discovery"`
+	DNS                  dns.Stats            `json:"dns"`
 	Mesh                 meshStatus           `json:"mesh,omitempty"`
 	Peers                []peerStatusResponse `json:"peers"`
 }
@@ -274,6 +276,9 @@ func (s *Service) OperationsStatus(ctx context.Context) (operationsStatus, error
 		Mesh:  meshStatusFromCluster(clusterStatus.Mesh),
 		Peers: mergePeerStatus(storeStats.Peers, clusterStatus.Peers),
 	}
+	if s.dnsProvider != nil {
+		response.DNS = s.dnsProvider.Stats()
+	}
 	if response.NodeID == 0 {
 		response.NodeID = clusterStatus.NodeID
 	}
@@ -373,6 +378,7 @@ func (s *Service) Metrics(ctx context.Context) (string, error) {
 
 	var buf bytes.Buffer
 	nodeIDLabel := strconv.FormatInt(status.NodeID, 10)
+	writeDNSMetrics(&buf, status.DNS, nodeIDLabel)
 	writeMetricHelp(&buf, "notifier_event_log_last_sequence", "Local event log last sequence.", "gauge")
 	writeGauge(&buf, "notifier_event_log_last_sequence", map[string]string{"node_id": nodeIDLabel}, float64(status.LastEventSequence))
 	writeMetricHelp(&buf, "notifier_user_conflicts_total", "Total recorded user conflicts.", "counter")
@@ -579,6 +585,45 @@ func (s *Service) Metrics(ctx context.Context) (string, error) {
 		}
 	}
 	return buf.String(), nil
+}
+
+func writeDNSMetrics(buf *bytes.Buffer, stats dns.Stats, nodeID string) {
+	writeMetricHelp(buf, "turntf_dns_queries_total", "DNS queries grouped by type, response code and protocol.", "counter")
+	for _, sample := range stats.Queries {
+		writeCounter(buf, "turntf_dns_queries_total", map[string]string{
+			"node_id": nodeID, "qtype": sample.QType, "rcode": sample.RCode, "proto": sample.Proto,
+		}, sample.Total)
+	}
+	for _, counter := range []struct {
+		name   string
+		help   string
+		values map[string]uint64
+	}{
+		{"turntf_dns_axfr_total", "DNS zone transfers grouped by result.", stats.AXFR},
+		{"turntf_dns_notify_total", "DNS notifications grouped by result.", stats.Notify},
+	} {
+		writeMetricHelp(buf, counter.name, counter.help, "counter")
+		results := make([]string, 0, len(counter.values))
+		for result := range counter.values {
+			results = append(results, result)
+		}
+		sort.Strings(results)
+		for _, result := range results {
+			writeCounter(buf, counter.name, map[string]string{"node_id": nodeID, "result": result}, counter.values[result])
+		}
+	}
+	writeMetricHelp(buf, "turntf_dns_zone_records", "DNS zone records grouped by source.", "gauge")
+	writeGauge(buf, "turntf_dns_zone_records", map[string]string{"node_id": nodeID, "source": "static"}, float64(stats.StaticRecords))
+	writeGauge(buf, "turntf_dns_zone_records", map[string]string{"node_id": nodeID, "source": "dynamic"}, float64(stats.DynamicRecords))
+	writeMetricHelp(buf, "turntf_dns_zone_serial", "Current DNS SOA serial by zone.", "gauge")
+	zones := make([]string, 0, len(stats.ZoneSerial))
+	for zone := range stats.ZoneSerial {
+		zones = append(zones, zone)
+	}
+	sort.Strings(zones)
+	for _, zone := range zones {
+		writeGauge(buf, "turntf_dns_zone_serial", map[string]string{"node_id": nodeID, "zone": zone}, float64(stats.ZoneSerial[zone]))
+	}
 }
 
 // mergePeerStatus 合并 store 层的对等节点统计和集群层的对等节点状态，生成统一的 peerStatusResponse 列表。

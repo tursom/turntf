@@ -230,6 +230,7 @@ cp ./config.example.toml ./config.toml   # 完整配置模板
 | 配置段 | 说明 |
 |---|---|
 | `services.http` | HTTP API 监听地址，默认 `:8080`；集群入口 `/internal/cluster/ws` 固定挂载在此监听器 |
+| `services.dns` | 内置 UDP/TCP 权威 DNS，默认关闭；启用时依赖 `cluster.kv_consensus.enabled = true` |
 | `services.tcp_mtls` | 原生集群 TCP+mTLS，默认关闭；CA、节点证书、白名单、帧上限与握手超时 |
 | `services.zeromq` | ZeroMQ 传输，需 `enabled = true`，支持 `none` 和 `curve` 安全模式 |
 | `services.libp2p` | libp2p 集群传输，支持 DHT、mDNS、relay、hole punching、Gossipsub |
@@ -239,6 +240,30 @@ cp ./config.example.toml ./config.toml   # 完整配置模板
 | `logging` | 日志级别 (`debug`/`info`/`warn`/`error`) 和可选 JSON 行日志文件路径 |
 
 完整字段说明见 `config.example.toml` 中的注释。
+
+### 内置权威 DNS
+
+启用前先设置 `cluster.secret`，确保创建集群 manager，并配置 `[cluster.kv_consensus]` 的持久目录、voter 节点 ID 和首次引导策略，再配置 `[services.dns]`：
+
+```toml
+[services.dns]
+enabled = true
+listen_addr = "127.0.0.1:5353"
+zone = "turntf."
+kv_database = "dns"
+overlay_database = "overlay-production"
+default_ttl = 60
+dynamic_ttl = 30
+reverse_zone = "0.250.10.in-addr.arpa."
+axfr_allowed_cidrs = ["127.0.0.1/32", "::1/128"]
+notify_targets = []
+```
+
+DNS 直接读取本机 Raft KV FSM；静态记录来自 `kv_database`，有效动态租约来自可选的 `overlay_database`（设为空字符串关闭联动）。`reverse_zone` 留空关闭自动 PTR；TTL 单位为秒，范围为 `1..86400`。未启用 DNS 时跳过其字段校验，不创建监听或后台任务。启用但未配置 KV 共识、配置非法或 UDP/TCP 任一绑定失败时，服务启动报错；运行中的 DNS 监听错误也会触发服务关闭。管理员可通过 `/ops/status` 与 `/metrics` 查看 DNS 状态和统计。
+
+现有 DNS 系统可将 `turntf` 区域条件转发到 `127.0.0.1:5353`；也可配置 Secondary Zone，通过 TCP AXFR 拉取记录。AXFR 仅允许 `axfr_allowed_cidrs` 中的客户端，空列表拒绝所有传送；需要主动变更通知时，将下游 DNS 的 `host:port` 填入 `notify_targets`。
+
+容器部署时将 `listen_addr` 改为 `:5353`，同时映射 UDP 和 TCP，例如 `-p 127.0.0.1:5353:5353/udp -p 127.0.0.1:5353:5353/tcp`。专属静态 IP 也可使用标准 53 端口。记录键格式、租约兼容规则和接入示例见 [DNS 服务设计](docs/dns-service-design.md)。
 
 ## 文档索引
 
@@ -254,6 +279,7 @@ cp ./config.example.toml ./config.toml   # 完整配置模板
 - [客户端接入流程](docs/client-flow.md)
 - [客户端 WebSocket 接口](docs/client-websocket.md)
 - [运维手册](docs/operations.md)
+- [内置权威 DNS 与动态租约解析](docs/dns-service-design.md)
 - [异构转发与路由规划](docs/heterogeneous-forwarding-routing-plan.md)
 - [libp2p 接入计划](docs/libp2p-plan.md)
 - [原生 TCP+mTLS 集群传输](docs/tcp-mtls-cluster.md)

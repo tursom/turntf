@@ -10,6 +10,7 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/tursom/turntf/internal/cluster"
+	"github.com/tursom/turntf/internal/dns"
 	"github.com/tursom/turntf/internal/store"
 )
 
@@ -45,6 +46,8 @@ type servicesConfig struct {
 	TCPMTLS cluster.TCPMTLSConfig `toml:"tcp_mtls"`
 	// HTTP HTTP API 服务配置
 	HTTP httpServiceConfig `toml:"http"`
+	// DNS 可选的内置权威 DNS 服务配置
+	DNS dns.Config `toml:"dns"`
 	// ZeroMQ ZeroMQ 协议监听器配置
 	ZeroMQ zeroMQFileConfig `toml:"zeromq"`
 	// LibP2P LibP2P 协议配置
@@ -306,6 +309,8 @@ type runtimeServeConfig struct {
 type runtimeServicesConfig struct {
 	// HTTP HTTP API 监听配置
 	HTTP runtimeHTTPServiceConfig
+	// DNS 已规范化并校验 KV 共识依赖的权威 DNS 配置
+	DNS dns.Config
 	// ZeroMQ 运行时 ZeroMQ 配置（已转换为 cluster 包类型）
 	ZeroMQ cluster.ZeroMQConfig
 	// LibP2P 运行时 LibP2P 配置（已转换为 cluster 包类型）
@@ -423,6 +428,13 @@ func (c serveConfig) runtimeConfig(configPath string) (runtimeServeConfig, error
 	loggingCfg, err := c.Logging.runtimeConfig()
 	if err != nil {
 		return runtimeServeConfig{}, err
+	}
+	dnsCfg, err := c.Services.DNS.Normalize()
+	if err != nil {
+		return runtimeServeConfig{}, fmt.Errorf("services.dns: %w", err)
+	}
+	if dnsCfg.Enabled && !c.Cluster.KVConsensus.Enabled {
+		return runtimeServeConfig{}, fmt.Errorf("services.dns requires cluster.kv_consensus.enabled = true")
 	}
 
 	messageWindowSize := c.Store.MessageWindowSize
@@ -574,6 +586,9 @@ func (c serveConfig) runtimeConfig(configPath string) (runtimeServeConfig, error
 	if err := validateClusterFileConfig(&clusterCfg); err != nil {
 		return runtimeServeConfig{}, fmt.Errorf("invalid cluster config: %w", err)
 	}
+	if dnsCfg.Enabled && !clusterCfg.Enabled() {
+		return runtimeServeConfig{}, fmt.Errorf("services.dns requires an enabled cluster manager (configure cluster.secret)")
+	}
 	if clusterCfg.Enabled() && strings.TrimSpace(c.Auth.TokenSecret) == clusterCfg.ClusterSecret {
 		return runtimeServeConfig{}, fmt.Errorf("auth.token_secret must differ from cluster.secret")
 	}
@@ -584,6 +599,7 @@ func (c serveConfig) runtimeConfig(configPath string) (runtimeServeConfig, error
 			HTTP: runtimeHTTPServiceConfig{
 				ListenAddr: httpListenAddr,
 			},
+			DNS:    dnsCfg,
 			ZeroMQ: clusterCfg.ZeroMQ,
 			LibP2P: clusterCfg.LibP2P,
 		},

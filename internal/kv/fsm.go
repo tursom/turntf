@@ -116,6 +116,14 @@ func (f *FSM) Watch(database, prefix string) Watch {
 	}}
 }
 func (f *FSM) State() State { f.mu.RLock(); defer f.mu.RUnlock(); return cloneState(f.state) }
+
+// Revision returns the local committed revision without copying the state.
+func (f *FSM) Revision() uint64 {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.state.Revision
+}
+
 func (f *FSM) Apply(log *raft.Log) any {
 	var cmd Command
 	if err := json.Unmarshal(log.Data, &cmd); err != nil {
@@ -207,8 +215,18 @@ func (f *FSM) Restore(r io.ReadCloser) error {
 		return err
 	}
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.state = normalizeState(s)
-	f.mu.Unlock()
+	// A restore replaces all databases. Notify every watcher while holding the
+	// lock so cancellation cannot close a channel during delivery. As with Apply,
+	// slow consumers must never block Raft; revision remains the source of truth.
+	change := Change{Revision: f.state.Revision, Op: "restore"}
+	for _, ch := range f.watchers {
+		select {
+		case ch <- change:
+		default:
+		}
+	}
 	return nil
 }
 
@@ -228,23 +246,25 @@ func (s *snapshot) Persist(sink raft.SnapshotSink) error {
 func (*snapshot) Release()     {}
 func cloneState(s State) State { return normalizeState(s) }
 func normalizeState(s State) State {
-	if s.Databases == nil {
-		s.Databases = map[string]Database{}
-	}
+	// State is copied under a read lock. Allocate every map before writing so
+	// readers and Raft snapshots neither mutate nor retain the live state.
+	out := State{Revision: s.Revision, Databases: make(map[string]Database, len(s.Databases))}
 	for n, d := range s.Databases {
-		if d.ACL == nil {
-			d.ACL = map[string]Permission{}
+		db := Database{
+			Owner: d.Owner,
+			ACL:   make(map[string]Permission, len(d.ACL)),
+			Data:  make(map[string]Entry, len(d.Data)),
 		}
-		if d.Data == nil {
-			d.Data = map[string]Entry{}
+		for principal, permission := range d.ACL {
+			db.ACL[principal] = permission
 		}
 		for k, e := range d.Data {
 			e.Value = append([]byte(nil), e.Value...)
-			d.Data[k] = e
+			db.Data[k] = e
 		}
-		s.Databases[n] = d
+		out.Databases[n] = db
 	}
-	return s
+	return out
 }
 func Keys(d Database) []string {
 	out := make([]string, 0, len(d.Data))

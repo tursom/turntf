@@ -2,6 +2,27 @@
 [services.http]
 listen_addr = ":8080"
 
+# 内置权威 DNS，默认关闭；启用时必须配置 cluster.secret 并启用 cluster.kv_consensus。
+[services.dns]
+enabled = false
+# 同时绑定 UDP 和 TCP；端口范围 1..65535，避免与宿主机现有 DNS 冲突。
+listen_addr = "127.0.0.1:5353"
+# 正向权威域名，内部规范化为小写并补尾点。
+zone = "turntf."
+# 静态记录所在的 Raft KV 数据库。
+kv_database = "dns"
+# 可选：动态租约所在数据库，如 overlay-production；空值关闭租约联动。
+overlay_database = ""
+# 静态/动态记录默认 TTL，单位秒，范围 1..86400。
+default_ttl = 60
+dynamic_ttl = 30
+# 可选反向区域，如 0.250.10.in-addr.arpa.；空值关闭 PTR 自动生成。
+reverse_zone = ""
+# TCP AXFR 客户端 CIDR 白名单；空列表拒绝所有区域传送。
+axfr_allowed_cidrs = ["127.0.0.1/32", "::1/128"]
+# KV 记录变化后发送 DNS NOTIFY 的下游地址，必须为 host:port。
+notify_targets = []
+
 # 原生 TCP+mTLS 仅用于集群；默认关闭。证书绑定持久化 node_id，详见 docs/tcp-mtls-cluster.md。
 [services.tcp_mtls]
 enabled = false

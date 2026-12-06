@@ -10,6 +10,7 @@ import (
 
 	"github.com/tursom/turntf/internal/app"
 	"github.com/tursom/turntf/internal/clock"
+	"github.com/tursom/turntf/internal/dns"
 	"github.com/tursom/turntf/internal/kv"
 	"github.com/tursom/turntf/internal/permission"
 	"github.com/tursom/turntf/internal/store"
@@ -124,6 +125,7 @@ type Service struct {
 	presence        OnlinePresenceResolver
 	sessions        OnlineSessionResolver
 	kvService       KVService
+	dnsProvider     interface{ Stats() dns.Stats }
 	traceStore      *trace.Store
 	transientRecvMu sync.RWMutex
 	transientRecv   TransientPacketReceiver // 当前活跃的即时包接收器（通常是 HTTP 层）
@@ -198,6 +200,11 @@ func New(st *store.Store, eventSink EventSink) *Service {
 		registrar.SetLocalOperationsHandler(service.handleLocalOperation)
 	}
 	return service
+}
+
+// SetDNSProvider 在开始处理请求前注入 DNS 运维状态来源；nil 表示未启用。
+func (s *Service) SetDNSProvider(provider interface{ Stats() dns.Stats }) {
+	s.dnsProvider = provider
 }
 
 // ProbeRoute initiates one diagnostic attempt. The returned ID remains queryable on a routing error.

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/tursom/turntf/internal/api"
 	"github.com/tursom/turntf/internal/auth"
 	"github.com/tursom/turntf/internal/cluster"
+	"github.com/tursom/turntf/internal/dns"
 	"github.com/tursom/turntf/internal/store"
 )
 
@@ -43,7 +45,7 @@ func newServeCommand(ioCfg commandIO) *cobra.Command {
 //  5. 事件日志裁剪 —— 可选的后台定时裁剪任务
 //  6. 认证签名器 —— 创建 JWT Token 签名器
 //  7. 集群网络 —— 组建 Mesh 网络（WebSocket 对等连接）
-//  8. API 服务 —— 创建 gRPC 风格的服务层和 HTTP 传输层
+//  8. DNS 与 API 服务 —— 可选的权威 DNS，创建服务层和 HTTP 传输层
 //  9. ZeroMQ 监听 —— 可选的 ZeroMQ 协议监听器
 //  10. HTTP 服务器 —— 启动 HTTP API 和集群 WebSocket
 //  11. 信号等待 —— 阻塞等待服务错误或关闭信号
@@ -102,6 +104,46 @@ func serveRuntime(ctx context.Context, configPath string, logOutput io.Writer) e
 	}
 
 	svc := api.New(st, manager)
+	// HTTP 与 DNS 各上报一次终止错误，避免关闭期间发送方阻塞。
+	errCh := make(chan error, 2)
+	if cfg.Services.DNS.Enabled {
+		if !cfg.Cluster.KVConsensus.Enabled || manager == nil {
+			return fmt.Errorf("services.dns requires an active cluster manager with KV consensus enabled")
+		}
+		source := manager.KVFSM()
+		if source == nil {
+			return fmt.Errorf("services.dns requires an active KV consensus FSM")
+		}
+		dnsServer, err := dns.NewServer(cfg.Services.DNS, source)
+		if err != nil {
+			return fmt.Errorf("create DNS server: %w", err)
+		}
+		defer dnsServer.Close()
+		// Start 同步绑定 UDP/TCP；绑定失败时直接返回，不启动 HTTP。
+		if err := dnsServer.Start(runCtx); err != nil {
+			return fmt.Errorf("start DNS server: %w", err)
+		}
+		svc.SetDNSProvider(dnsServer)
+		go func() {
+			for {
+				select {
+				case err, ok := <-dnsServer.Errors():
+					if !ok {
+						return
+					}
+					if err != nil {
+						errCh <- fmt.Errorf("DNS listener: %w", err)
+						return
+					}
+				case <-runCtx.Done():
+					return
+				}
+			}
+		}()
+		log.Info().Str("component", "dns").Str("event", "dns_listener_started").
+			Str("addr", cfg.Services.DNS.ListenAddr).Str("zone", cfg.Services.DNS.Zone).
+			Msg("dns listener started")
+	}
 	httpAPI := api.NewHTTP(svc, api.HTTPOptions{
 		NodeID:            st.NodeID(),
 		Signer:            signer,
@@ -143,7 +185,6 @@ func serveRuntime(ctx context.Context, configPath string, logOutput io.Writer) e
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
-	errCh := make(chan error, 1)
 	log.Info().Str("component", "turntf").Str("event", "config_loaded").Str("path", cfg.ConfigPath).Msg("config loaded")
 	log.Info().Str("component", "turntf").Str("event", "node_identity").Int64("node_id", st.NodeID()).Msg("node identity")
 	log.Info().Str("component", "turntf").Str("event", "http_api_listening").Str("addr", cfg.Services.HTTP.ListenAddr).Msg("http api listening")
@@ -160,26 +201,33 @@ func serveRuntime(ctx context.Context, configPath string, logOutput io.Writer) e
 	if manager != nil {
 		log.Info().Str("component", "cluster").Str("event", "websocket_listening").Str("addr", cfg.Services.HTTP.ListenAddr).Str("path", cluster.WebSocketPath).Msg("websocket listening")
 	}
+	// 独立等待 HTTP 退出，不能从混有 DNS 错误的 errCh 判断 HTTP 已停止。
+	httpDone := make(chan error, 1)
 	go func() {
-		errCh <- apiServer.ListenAndServe()
+		httpErr := apiServer.ListenAndServe()
+		httpDone <- httpErr
+		errCh <- httpErr
 	}()
-	// 同时等待监听失败和进程级取消；取消时给现有请求一个有界的退出窗口。
+	// 任一监听失败或进程取消都关闭 HTTP，给现有请求一个有界的退出窗口。
 	select {
 	case err = <-errCh:
 	case <-runCtx.Done():
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		shutdownErr := apiServer.Shutdown(shutdownCtx)
-		shutdownCancel()
-		if shutdownErr != nil {
-			_ = apiServer.Close()
-			return shutdownErr
-		}
-		err = <-errCh
 	}
+	cancelRun()
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutdownErr := apiServer.Shutdown(shutdownCtx)
+	shutdownCancel()
+	if shutdownErr != nil {
+		_ = apiServer.Close()
+	}
+	httpErr := <-httpDone
 	if errors.Is(err, http.ErrServerClosed) {
-		return nil
+		err = nil
 	}
-	return err
+	if err == nil && !errors.Is(httpErr, http.ErrServerClosed) {
+		err = httpErr
+	}
+	return errors.Join(err, shutdownErr)
 }
 
 // startEventLogPruneLoop 启动一个后台协程，按指定间隔定时裁剪事件日志。

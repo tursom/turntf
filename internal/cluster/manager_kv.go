@@ -50,6 +50,7 @@ func (m *Manager) startKVConsensus() error {
 		HeartbeatTimeout:   time.Duration(cfg.HeartbeatTimeoutMs) * time.Millisecond,
 		ElectionTimeout:    time.Duration(cfg.ElectionTimeoutMs) * time.Millisecond,
 		LeaderLeaseTimeout: time.Duration(cfg.LeaderLeaseTimeoutMs) * time.Millisecond,
+		CommitTimeout:      time.Duration(cfg.CommitTimeoutMs) * time.Millisecond,
 	}, dataDir)
 	if err != nil {
 		_ = transport.Close()

@@ -12,7 +12,7 @@
 
 | 流量来源 | 默认策略 |
 | --- | --- |
-| KV Raft | 心跳超时 6000ms、选举超时 6000ms、Leader lease 3000ms；多跳共识使用二进制 v1 |
+| KV Raft | 心跳超时 6000ms、选举超时 6000ms、Leader lease 3000ms、Commit 超时 1000ms；多跳共识使用二进制 v1 |
 | 链路探测 | 初始/不稳定 2s；稳定主连接 10s；健康且空闲的备用连接 30s；失联上限 90s |
 | WSS 保活 | 45s 检查一次，最近 40s 有收发则跳过 Ping；读超时 135s，二进制数据和 Pong 续期 |
 | 拨号 | 失败指数退避至 60s，附加 ±20% 抖动；通过握手后的连接断开会重置退避 |
@@ -23,15 +23,16 @@
 | 直连 | 发送顶层信封，避免 `ForwardedPacket` 二次编码；多跳和携带消息轨迹的复制仍走转发路径 |
 | HTTP | 协商 gzip 后压缩至少 512B 的文本/JSON；升级连接、SSE、watch、HEAD、OPTIONS 透传 |
 
-Raft 的三个配置位于 `[cluster.kv_consensus]`：
+Raft 的四个配置位于 `[cluster.kv_consensus]`：
 
 ```toml
 heartbeat_timeout_ms = 6000
 election_timeout_ms = 6000
 leader_lease_timeout_ms = 3000
+commit_timeout_ms = 1000
 ```
 
-各值必须为 100–60000ms，选举超时不得小于心跳超时，lease 不得大于心跳超时。生产默认值意味着故障切主约需数秒至十余秒；直接调用 `kv.NewNode` 且不指定超时仍沿用 Raft 原始默认值。
+`heartbeat_timeout_ms`、`election_timeout_ms`、`leader_lease_timeout_ms` 范围为 100–60000ms，`commit_timeout_ms` 范围为 50–60000ms；选举超时不得小于心跳超时，lease 不得大于心跳超时。生产默认值意味着故障切主约需数秒至十余秒，空闲时 follower 获知最后提交索引的广播间隔为 1–2 秒（新写入仍即时复制）；直接调用 `kv.NewNode` 且不指定超时仍沿用 Raft 原始默认值。
 
 拓扑重放与转发共用每邻居的有界邮箱，同一来源只保留最新版本。发送失败的公告会退避重试，保证同版本去重不会让多跳下游永久漏掉公告；建连读取也不会被同步发送整份拓扑缓存阻塞。查询直连路径保留备用连接的健康资格复查，样本新鲜窗口适配新的 30s 备用探测周期。
 

@@ -81,6 +81,7 @@ type KVConsensusConfig struct {
 	HeartbeatTimeoutMs   int64
 	ElectionTimeoutMs    int64
 	LeaderLeaseTimeoutMs int64
+	CommitTimeoutMs      int64
 }
 
 // 零值字段将在WithDefaults和Validate过程中填充为合理的默认值。
@@ -150,6 +151,7 @@ const (
 	DefaultKVHeartbeatTimeoutMs   int64 = 6000
 	DefaultKVElectionTimeoutMs    int64 = 6000
 	DefaultKVLeaderLeaseTimeoutMs int64 = 3000
+	DefaultKVCommitTimeoutMs      int64 = 1000
 )
 
 // ZeroMQ安全模式常量。
@@ -169,6 +171,9 @@ func (c Config) WithDefaults() Config {
 		}
 		if c.KVConsensus.LeaderLeaseTimeoutMs == 0 {
 			c.KVConsensus.LeaderLeaseTimeoutMs = DefaultKVLeaderLeaseTimeoutMs
+		}
+		if c.KVConsensus.CommitTimeoutMs == 0 {
+			c.KVConsensus.CommitTimeoutMs = DefaultKVCommitTimeoutMs
 		}
 	}
 	c.TCPMTLS = c.TCPMTLS.withDefaults()

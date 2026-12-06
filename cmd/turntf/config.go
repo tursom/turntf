@@ -160,6 +160,7 @@ type kvConsensusFileConfig struct {
 	HeartbeatTimeoutMs   int64    `toml:"heartbeat_timeout_ms"`
 	ElectionTimeoutMs    int64    `toml:"election_timeout_ms"`
 	LeaderLeaseTimeoutMs int64    `toml:"leader_lease_timeout_ms"`
+	CommitTimeoutMs      int64    `toml:"commit_timeout_ms"`
 }
 
 // clusterForwardingFileConfig 消息转发策略配置。
@@ -570,6 +571,7 @@ func (c serveConfig) runtimeConfig(configPath string) (runtimeServeConfig, error
 			HeartbeatTimeoutMs:   c.Cluster.KVConsensus.HeartbeatTimeoutMs,
 			ElectionTimeoutMs:    c.Cluster.KVConsensus.ElectionTimeoutMs,
 			LeaderLeaseTimeoutMs: c.Cluster.KVConsensus.LeaderLeaseTimeoutMs,
+			CommitTimeoutMs:      c.Cluster.KVConsensus.CommitTimeoutMs,
 		},
 		MessageWindowSize:               messageWindowSize,
 		MaxClockSkewMs:                  maxClockSkewMs,

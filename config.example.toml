@@ -163,11 +163,12 @@ data_dir = "./data/kv"
 bootstrap = false
 voters = []
 learners = []
-# 0 或省略使用以下默认值；各项范围为 100..60000 毫秒。
-# election >= heartbeat，leader_lease <= heartbeat；默认故障选主约 6–12 秒。
+# 0 或省略使用以下默认值；heartbeat/election/leader_lease 范围为 100..60000 毫秒，commit 为 50..60000 毫秒。
+# election >= heartbeat，leader_lease <= heartbeat；默认故障选主约 6–12 秒，空闲提交广播约 1–2 秒。
 heartbeat_timeout_ms = 6000
 election_timeout_ms = 6000
 leader_lease_timeout_ms = 3000
+commit_timeout_ms = 1000
 
 # forwarding 控制 mesh 路由的转发能力和费用策略。
 [cluster.forwarding]

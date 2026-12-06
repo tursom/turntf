@@ -13,13 +13,15 @@ func (c *Config) validateKVConsensus() error {
 	for _, timeout := range []struct {
 		name string
 		ms   int64
+		min  int64
 	}{
-		{"heartbeat_timeout_ms", cfg.HeartbeatTimeoutMs},
-		{"election_timeout_ms", cfg.ElectionTimeoutMs},
-		{"leader_lease_timeout_ms", cfg.LeaderLeaseTimeoutMs},
+		{"heartbeat_timeout_ms", cfg.HeartbeatTimeoutMs, 100},
+		{"election_timeout_ms", cfg.ElectionTimeoutMs, 100},
+		{"leader_lease_timeout_ms", cfg.LeaderLeaseTimeoutMs, 100},
+		{"commit_timeout_ms", cfg.CommitTimeoutMs, 50},
 	} {
-		if timeout.ms < 100 || timeout.ms > 60000 {
-			return fmt.Errorf("kv consensus %s must be between 100 and 60000", timeout.name)
+		if timeout.ms < timeout.min || timeout.ms > 60000 {
+			return fmt.Errorf("kv consensus %s must be between %d and 60000", timeout.name, timeout.min)
 		}
 	}
 	if cfg.ElectionTimeoutMs < cfg.HeartbeatTimeoutMs {

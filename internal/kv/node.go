@@ -21,6 +21,27 @@ type NodeOptions struct {
 	HeartbeatTimeout   time.Duration
 	ElectionTimeout    time.Duration
 	LeaderLeaseTimeout time.Duration
+	CommitTimeout      time.Duration
+}
+
+func raftConfig(opts NodeOptions) *raft.Config {
+	cfg := raft.DefaultConfig()
+	if opts.HeartbeatTimeout > 0 {
+		cfg.HeartbeatTimeout = opts.HeartbeatTimeout
+	}
+	if opts.ElectionTimeout > 0 {
+		cfg.ElectionTimeout = opts.ElectionTimeout
+	}
+	if opts.LeaderLeaseTimeout > 0 {
+		cfg.LeaderLeaseTimeout = opts.LeaderLeaseTimeout
+	}
+	if opts.CommitTimeout > 0 {
+		cfg.CommitTimeout = opts.CommitTimeout
+	}
+	cfg.LocalID = opts.ID
+	cfg.ProtocolVersion = raft.ProtocolVersionMax
+	cfg.PreVoteDisabled = false
+	return cfg
 }
 
 type Node struct {
@@ -44,19 +65,7 @@ func NewNode(opts NodeOptions) (*Node, error) {
 	if opts.SnapshotStore == nil {
 		opts.SnapshotStore = raft.NewInmemSnapshotStore()
 	}
-	cfg := raft.DefaultConfig()
-	if opts.HeartbeatTimeout > 0 {
-		cfg.HeartbeatTimeout = opts.HeartbeatTimeout
-	}
-	if opts.ElectionTimeout > 0 {
-		cfg.ElectionTimeout = opts.ElectionTimeout
-	}
-	if opts.LeaderLeaseTimeout > 0 {
-		cfg.LeaderLeaseTimeout = opts.LeaderLeaseTimeout
-	}
-	cfg.LocalID = opts.ID
-	cfg.ProtocolVersion = raft.ProtocolVersionMax
-	cfg.PreVoteDisabled = false
+	cfg := raftConfig(opts)
 	r, err := raft.NewRaft(cfg, opts.FSM, opts.LogStore, opts.StableStore, opts.SnapshotStore, opts.Transport)
 	if err != nil {
 		return nil, err

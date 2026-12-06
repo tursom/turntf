@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -39,12 +40,14 @@ type webSocketTransport struct {
 
 // webSocketTransportConn 包装gorilla WebSocket连接，实现TransportConn接口。
 type webSocketTransportConn struct {
-	conn         *websocket.Conn
-	direction    string
-	localAddr    string
-	remoteAddr   string
-	writeWait    time.Duration
-	pingInterval time.Duration
+	conn            *websocket.Conn
+	direction       string
+	localAddr       string
+	remoteAddr      string
+	writeWait       time.Duration
+	pingInterval    time.Duration
+	readTimeout     time.Duration
+	lastWriteOrRead atomic.Int64
 
 	writeMu   transportWriteMutex
 	closeOnce sync.Once
@@ -114,9 +117,6 @@ func (t *webSocketTransport) Upgrade(w http.ResponseWriter, r *http.Request) (Tr
 func (t *webSocketTransport) wrapConn(conn *websocket.Conn, outbound bool) TransportConn {
 	conn.SetReadLimit(t.readLimit)
 	_ = conn.SetReadDeadline(time.Now().Add(t.readTimeout))
-	conn.SetPongHandler(func(string) error {
-		return conn.SetReadDeadline(time.Now().Add(t.readTimeout))
-	})
 
 	direction := "inbound"
 	if outbound {
@@ -129,8 +129,14 @@ func (t *webSocketTransport) wrapConn(conn *websocket.Conn, outbound bool) Trans
 		remoteAddr:   addrString(conn.RemoteAddr()),
 		writeWait:    t.writeWait,
 		pingInterval: t.pingInterval,
+		readTimeout:  t.readTimeout,
 		done:         make(chan struct{}),
 	}
+	wrapped.lastWriteOrRead.Store(time.Now().UnixNano())
+	conn.SetPongHandler(func(string) error {
+		wrapped.lastWriteOrRead.Store(time.Now().UnixNano())
+		return conn.SetReadDeadline(time.Now().Add(wrapped.readTimeout))
+	})
 	go wrapped.pingLoop()
 	return wrapped
 }
@@ -158,6 +164,8 @@ func (c *webSocketTransportConn) Receive(ctx context.Context) ([]byte, error) {
 	if messageType != websocket.BinaryMessage {
 		return nil, errNonBinaryWebSocketFrame
 	}
+	c.lastWriteOrRead.Store(time.Now().UnixNano())
+	_ = c.conn.SetReadDeadline(time.Now().Add(c.readTimeout))
 	return data, nil
 }
 
@@ -218,12 +226,21 @@ func (c *webSocketTransportConn) pingLoop() {
 		case <-c.done:
 			return
 		case <-ticker.C:
+			if !c.shouldSendPing(time.Now()) {
+				continue
+			}
 			if err := c.writeMessage(context.Background(), websocket.PingMessage, nil); err != nil {
 				_ = c.Close()
 				return
 			}
 		}
 	}
+}
+
+func (c *webSocketTransportConn) shouldSendPing(now time.Time) bool {
+	// 随测试注入的周期缩放；生产环境是 45s 周期、40s 活动窗口。
+	activityWindow := c.pingInterval * 8 / 9
+	return now.Sub(time.Unix(0, c.lastWriteOrRead.Load())) >= activityWindow
 }
 
 // writeMessage 以二进制帧发送消息。支持上下文取消和写入截止时间。
@@ -256,11 +273,12 @@ func (c *webSocketTransportConn) writeMessage(ctx context.Context, messageType i
 	}
 	if err := c.conn.WriteMessage(messageType, payload); err != nil {
 		// Gorilla and TLS retain a fatal write error. Waiting for the next ping
-		// keeps selecting a permanently unusable adjacency for up to 15 seconds.
+		// keeps selecting a permanently unusable adjacency until the next ping.
 		// Closing the raw socket releases Receive so Runtime can remove it now.
 		c.abortWrite()
 		return err
 	}
+	c.lastWriteOrRead.Store(time.Now().UnixNano())
 	return nil
 }
 

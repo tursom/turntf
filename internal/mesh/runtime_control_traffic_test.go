@@ -95,10 +95,10 @@ func TestStandbyProbeIdleCadenceActivityAndDeadline(t *testing.T) {
 	primary.samples, backup.samples = 8, 8
 	primary.rttEWMA, backup.rttEWMA = 10, 20
 	now := time.Now()
-	if got := r.standbyProbeInterval(backup, now); got != 4*r.pingInterval {
+	if got := r.probeInterval(backup, now); got != r.steadyStandbyProbeInterval {
 		t.Fatalf("idle standby interval %v", got)
 	}
-	if got := r.standbyProbeInterval(primary, now); got != r.pingInterval {
+	if got := r.probeInterval(primary, now); got != r.steadyPrimaryProbeInterval {
 		t.Fatalf("primary interval %v", got)
 	}
 	backup.lastProbeSent = now
@@ -113,8 +113,8 @@ func TestStandbyProbeIdleCadenceActivityAndDeadline(t *testing.T) {
 	}
 	backup.mu.Lock()
 	clear(backup.inflightPings)
-	backup.lastProbeSent = now.Add(-9 * time.Second)
-	backup.lastProbeSuccess = now.Add(-29 * time.Second)
+	backup.lastProbeSent = now.Add(-r.steadyStandbyProbeInterval - time.Second)
+	backup.lastProbeSuccess = now.Add(-r.livenessTimeout + time.Second)
 	backup.lastBusinessActivity.Store(0)
 	backup.mu.Unlock()
 	r.sendPing(context.Background(), backup)

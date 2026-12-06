@@ -104,11 +104,13 @@ type meshRoute struct {
 }
 
 type meshMetrics struct {
-	ForwardedPackets []meshMetricSample `json:"forwarded_packets,omitempty"`
-	ForwardedBytes   []meshMetricSample `json:"forwarded_bytes,omitempty"`
-	RoutingNoPath    []meshMetricSample `json:"routing_no_path,omitempty"`
-	DecisionCost     []meshCostSample   `json:"decision_cost,omitempty"`
-	BridgeForwards   []meshMetricSample `json:"bridge_forwards,omitempty"`
+	WireTraffic      []app.ClusterMeshWireTrafficSample `json:"wire_traffic,omitempty"`
+	DialFailures     map[string]uint64                  `json:"dial_failures,omitempty"`
+	ForwardedPackets []meshMetricSample                 `json:"forwarded_packets,omitempty"`
+	ForwardedBytes   []meshMetricSample                 `json:"forwarded_bytes,omitempty"`
+	RoutingNoPath    []meshMetricSample                 `json:"routing_no_path,omitempty"`
+	DecisionCost     []meshCostSample                   `json:"decision_cost,omitempty"`
+	BridgeForwards   []meshMetricSample                 `json:"bridge_forwards,omitempty"`
 }
 
 type meshMetricSample struct {
@@ -437,6 +439,36 @@ func (s *Service) Metrics(ctx context.Context) (string, error) {
 		writeMetricHelp(&buf, counter.name, "Native TCP mTLS transport counter.", "counter")
 		writeGauge(&buf, counter.name, map[string]string{"node_id": nodeIDLabel}, float64(counter.value))
 	}
+	writeMetricHelp(&buf, "turntf_mesh_wire_frames_total", "Mesh encoded frames grouped by envelope type, transport and direction.", "counter")
+	for _, sample := range status.Mesh.Metrics.WireTraffic {
+		writeCounter(&buf, "turntf_mesh_wire_frames_total", map[string]string{
+			"node_id":       nodeIDLabel,
+			"envelope_type": sample.EnvelopeType,
+			"transport":     sample.Transport,
+			"direction":     sample.Direction,
+		}, sample.Frames)
+	}
+	writeMetricHelp(&buf, "turntf_mesh_wire_bytes_total", "Mesh encoded bytes including application signatures, excluding transport framing.", "counter")
+	for _, sample := range status.Mesh.Metrics.WireTraffic {
+		writeCounter(&buf, "turntf_mesh_wire_bytes_total", map[string]string{
+			"node_id":       nodeIDLabel,
+			"envelope_type": sample.EnvelopeType,
+			"transport":     sample.Transport,
+			"direction":     sample.Direction,
+		}, sample.Bytes)
+	}
+	writeMetricHelp(&buf, "turntf_mesh_dial_failures_total", "Mesh dial failures grouped by transport.", "counter")
+	transports := make([]string, 0, len(status.Mesh.Metrics.DialFailures))
+	for transport := range status.Mesh.Metrics.DialFailures {
+		transports = append(transports, transport)
+	}
+	sort.Strings(transports)
+	for _, transport := range transports {
+		writeCounter(&buf, "turntf_mesh_dial_failures_total", map[string]string{
+			"node_id":   nodeIDLabel,
+			"transport": transport,
+		}, status.Mesh.Metrics.DialFailures[transport])
+	}
 	writeMetricHelp(&buf, "forwarded_packets_total", "Mesh forwarded packets grouped by traffic and path class.", "counter")
 	for _, sample := range status.Mesh.Metrics.ForwardedPackets {
 		writeGauge(&buf, "forwarded_packets_total", map[string]string{
@@ -665,6 +697,13 @@ func meshStatusFromCluster(status app.ClusterMeshStatus) meshStatus {
 		TopologyGeneration: status.TopologyGeneration,
 		Adjacencies:        status.Adjacencies,
 	}
+	out.Metrics.WireTraffic = append([]app.ClusterMeshWireTrafficSample(nil), status.Metrics.WireTraffic...)
+	if status.Metrics.DialFailures != nil {
+		out.Metrics.DialFailures = make(map[string]uint64, len(status.Metrics.DialFailures))
+		for transport, count := range status.Metrics.DialFailures {
+			out.Metrics.DialFailures[transport] = count
+		}
+	}
 	for _, capability := range status.TransportCapabilities {
 		out.TransportCapabilities = append(out.TransportCapabilities, meshTransportCapability{
 			Transport:                 capability.Transport,
@@ -785,6 +824,11 @@ func writeMetricHelp(buf *bytes.Buffer, name, help, metricType string) {
 // writeGauge 写入一行 Prometheus gauge 指标。
 func writeGauge(buf *bytes.Buffer, name string, labels map[string]string, value float64) {
 	fmt.Fprintf(buf, "%s%s %s\n", name, formatLabels(labels), strconv.FormatFloat(value, 'f', -1, 64))
+}
+
+// writeCounter 直接输出无符号累计值，避免 float64 转换丢失大计数的精度。
+func writeCounter(buf *bytes.Buffer, name string, labels map[string]string, value uint64) {
+	fmt.Fprintf(buf, "%s%s %s\n", name, formatLabels(labels), strconv.FormatUint(value, 10))
 }
 
 // formatLabels 将标签 map 格式化为 Prometheus 标签字符串 {key="value",...}。

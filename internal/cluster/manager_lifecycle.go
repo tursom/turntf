@@ -421,9 +421,7 @@ func (m *Manager) meshReplicationLoop() {
 			}
 		case <-antiEntropyTicker.C:
 			m.ensureMeshPeerSessions()
-			for _, sess := range m.meshPeerSessions() {
-				m.markSnapshotDigestDirty(sess.peerID, false)
-			}
+			m.markPeriodicSnapshotDigests(time.Now())
 		}
 	}
 }

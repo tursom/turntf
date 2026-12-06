@@ -35,7 +35,7 @@ type sessionBudgetConn struct {
 func (c *sessionBudgetConn) Send(ctx context.Context, p []byte) error {
 	if c.owner.enabled.Load() {
 		var env mesh.ClusterEnvelope
-		if proto.Unmarshal(p, &env) == nil && env.GetForwardedPacket().GetTrafficClass() == mesh.TrafficControlQuery {
+		if proto.Unmarshal(p, &env) == nil && (env.GetQueryRequest() != nil || env.GetQueryResponse() != nil || env.GetForwardedPacket().GetTrafficClass() == mesh.TrafficControlQuery) {
 			deadline, ok := ctx.Deadline()
 			budget := time.Duration(0)
 			if ok {

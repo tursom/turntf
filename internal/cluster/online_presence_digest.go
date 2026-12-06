@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 
+	"github.com/tursom/turntf/internal/mesh"
 	internalproto "github.com/tursom/turntf/internal/proto"
 	"github.com/tursom/turntf/internal/store"
 	"google.golang.org/protobuf/proto"
@@ -89,7 +90,7 @@ func (m *Manager) presenceControlLocked(mode internalproto.OnlinePresenceUpdateM
 	return &internalproto.OnlinePresenceUpdate{OriginNodeId: m.cfg.NodeID, RuntimeEpoch: m.localRuntimeEpoch, Generation: 1, ShardCount: onlinePresenceShardCount, Mode: mode}
 }
 
-// snapshotPresenceShardLocked 不清除 dirty 标记。定向修复或旧邻居的快照
+// snapshotPresenceShardLocked 不清除 dirty 标记。定向修复的快照
 // 不能吞掉尚未发给其他邻居的50ms增量。
 func (m *Manager) snapshotPresenceShardLocked(index int) *internalproto.OnlinePresenceUpdate {
 	users := make([]store.UserKey, 0, len(m.localPresenceUsersByShard[index]))
@@ -100,28 +101,62 @@ func (m *Manager) snapshotPresenceShardLocked(index int) *internalproto.OnlinePr
 	return m.buildOnlinePresenceUpdateLocked(internalproto.OnlinePresenceUpdateMode_ONLINE_PRESENCE_UPDATE_MODE_AUTHORITATIVE_SHARD, index, users)
 }
 
-func (m *Manager) repairOnlinePresenceShard(index int, fullRound bool) {
+func (m *Manager) broadcastPresenceDigest() {
 	binding := m.MeshRuntime()
 	if binding == nil {
 		return
 	}
 	m.mu.Lock()
-	full := m.snapshotPresenceShardLocked(index)
 	digest := m.presenceControlLocked(internalproto.OnlinePresenceUpdateMode_ONLINE_PRESENCE_UPDATE_MODE_DIGEST)
-	if index == 0 {
-		digest.StateDigest = m.presenceDigestLocked(m.cfg.NodeID)
-	}
+	digest.StateDigest = m.presenceDigestLocked(m.cfg.NodeID)
 	m.mu.Unlock()
 	for nodeID := range binding.TopologyStore().Snapshot().Nodes {
 		if nodeID <= 0 || nodeID == m.cfg.NodeID {
 			continue
 		}
-		if !fullRound && binding.runtime.SupportsPresenceDigest(nodeID) {
-			if index == 0 {
-				m.sendOnlinePresence(nodeID, digest)
+		// mesh-v1alpha4 保证全网能力一致，多跳节点也直接使用摘要。
+		m.sendOnlinePresence(nodeID, digest)
+	}
+}
+
+// 邻接回调发生时，新节点尚未必收齐多跳拓扑。复用已有的怀疑清理
+// tick 为新可达目标补一次摘要，避免空状态或建连期间漏掉的增量等待
+// 60 秒周期；稳态只检查目标集合，不构建摘要或权威分片。
+func (m *Manager) syncNewPresenceDigestTargets() {
+	binding := m.MeshRuntime()
+	if binding == nil {
+		return
+	}
+	var targets []int64
+	for nodeID := range binding.TopologyStore().Snapshot().Nodes {
+		if nodeID <= 0 || nodeID == m.cfg.NodeID {
+			continue
+		}
+		m.mu.Lock()
+		_, sent := m.presenceDigestTargets[nodeID]
+		m.mu.Unlock()
+		if sent {
+			continue
+		}
+		if _, reachable := binding.DescribeRoute(nodeID, mesh.TrafficControlCritical); reachable {
+			targets = append(targets, nodeID)
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+	m.mu.Lock()
+	update := m.presenceControlLocked(internalproto.OnlinePresenceUpdateMode_ONLINE_PRESENCE_UPDATE_MODE_DIGEST)
+	update.StateDigest = m.presenceDigestLocked(m.cfg.NodeID)
+	m.mu.Unlock()
+	for _, nodeID := range targets {
+		if m.sendOnlinePresence(nodeID, update) {
+			m.mu.Lock()
+			if m.presenceDigestTargets == nil {
+				m.presenceDigestTargets = make(map[int64]struct{})
 			}
-		} else {
-			m.sendOnlinePresence(nodeID, full)
+			m.presenceDigestTargets[nodeID] = struct{}{}
+			m.mu.Unlock()
 		}
 	}
 }
@@ -139,6 +174,14 @@ func (m *Manager) handlePresenceControl(update *internalproto.OnlinePresenceUpda
 	if update.OriginNodeId == m.cfg.NodeID || update.RuntimeEpoch < m.currentRuntimeEpochForNodeLocked(update.OriginNodeId) {
 		m.mu.Unlock()
 		return nil
+	}
+	// 有效源节点摘要本身即可自证存活，无需靠权威分片清除怀疑。
+	if mode == internalproto.OnlinePresenceUpdateMode_ONLINE_PRESENCE_UPDATE_MODE_DIGEST {
+		m.clearDisconnectSuspicionsForNodeLocked(update.OriginNodeId, update.RuntimeEpoch)
+		if update.RuntimeEpoch > m.onlinePresenceEpochs[update.OriginNodeId] {
+			// 多跳节点重启不会触发本节点的直连回调；给其新进程补本地摘要。
+			delete(m.presenceDigestTargets, update.OriginNodeId)
+		}
 	}
 	if mode == internalproto.OnlinePresenceUpdateMode_ONLINE_PRESENCE_UPDATE_MODE_DIGEST && bytes.Equal(update.StateDigest, m.presenceDigestLocked(update.OriginNodeId)) {
 		m.mu.Unlock()

@@ -86,6 +86,10 @@ func (m *Manager) discoveryLoop() {
 
 	ticker := time.NewTicker(membershipUpdateInterval)
 	defer ticker.Stop()
+	timer := time.NewTimer(membershipDebounceInterval)
+	timer.Stop()
+	defer timer.Stop()
+	var wakeC <-chan time.Time
 
 	m.reconcileDiscoveredDialers()
 	m.broadcastMembershipUpdate()
@@ -93,11 +97,32 @@ func (m *Manager) discoveryLoop() {
 		select {
 		case <-m.ctx.Done():
 			return
+		case <-m.membershipWake:
+			// 从第一次变化开始计时，连续变化不会无限延后发现。
+			if wakeC == nil {
+				timer.Reset(membershipDebounceInterval)
+				wakeC = timer.C
+			}
+		case <-wakeC:
+			wakeC = nil
+			m.expireDiscoveredCandidates()
+			m.reconcileDiscoveredDialers()
+			m.broadcastMembershipUpdate()
 		case <-ticker.C:
 			m.expireDiscoveredCandidates()
 			m.reconcileDiscoveredDialers()
 			m.broadcastMembershipUpdate()
 		}
+	}
+}
+
+func (m *Manager) wakeMembershipLoop() {
+	if m == nil || m.cfg.DiscoveryDisabled {
+		return
+	}
+	select {
+	case m.membershipWake <- struct{}{}:
+	default:
 	}
 }
 
@@ -240,6 +265,7 @@ func (m *Manager) discoveredCandidateSnapshot(nodeID int64, normalizedURL, zeroM
 	var snapshot discoveredPeerState
 	m.mu.Lock()
 	peer := m.discoveredPeers[normalizedURL]
+	changed := peer == nil
 	if peer == nil {
 		peer = &discoveredPeerState{
 			nodeID:                     nodeID,
@@ -261,6 +287,7 @@ func (m *Manager) discoveredCandidateSnapshot(nodeID int64, normalizedURL, zeroM
 	// 重置已过期或失败的状态回到candidate
 	if peer.state == "" || peer.state == discoveryStateExpired || peer.state == discoveryStateFailed {
 		peer.state = discoveryStateCandidate
+		changed = true
 	}
 	peer.lastSeenAt = now
 	if generation > peer.generation {
@@ -268,6 +295,9 @@ func (m *Manager) discoveredCandidateSnapshot(nodeID int64, normalizedURL, zeroM
 	}
 	snapshot = *peer
 	m.mu.Unlock()
+	if changed {
+		m.wakeMembershipLoop()
+	}
 
 	return snapshot, nil
 }
@@ -580,8 +610,12 @@ func (m *Manager) broadcastMembershipUpdate() {
 		return
 	}
 	sessions := m.membershipSessions()
+	if len(sessions) == 0 {
+		return
+	}
+	envelope := m.buildMembershipEnvelope()
 	for _, sess := range sessions {
-		m.sendMembershipUpdate(sess)
+		m.sendMembershipEnvelope(sess, envelope)
 	}
 }
 
@@ -590,7 +624,13 @@ func (m *Manager) sendMembershipUpdate(sess *session) {
 	if m == nil || m.cfg.DiscoveryDisabled || sess == nil || !sess.supportsMembership || sess.isClosed() {
 		return
 	}
-	envelope := m.buildMembershipEnvelope()
+	m.sendMembershipEnvelope(sess, m.buildMembershipEnvelope())
+}
+
+func (m *Manager) sendMembershipEnvelope(sess *session, envelope *internalproto.Envelope) {
+	if m == nil || m.cfg.DiscoveryDisabled || sess == nil || !sess.supportsMembership || sess.isClosed() {
+		return
+	}
 	if envelope == nil {
 		return
 	}
@@ -620,9 +660,14 @@ func (m *Manager) membershipSessions() []*session {
 		if peer == nil {
 			continue
 		}
+		if sess := peer.active; sess != nil && sess.supportsMembership && !sess.isClosed() {
+			sessions = append(sessions, sess)
+			continue
+		}
 		for _, sess := range peer.sessions {
 			if sess != nil && sess.supportsMembership && !sess.isClosed() {
 				sessions = append(sessions, sess)
+				break
 			}
 		}
 	}

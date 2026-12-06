@@ -246,13 +246,13 @@ func newTestRuntime(t testing.TB, localID int64, adapter TransportAdapter, opts 
 func TestRuntimeRejectsPreviousMeshProtocolEpoch(t *testing.T) {
 	t.Parallel()
 
-	if ProtocolVersion != "mesh-v1alpha3" {
-		t.Fatalf("unexpected mesh protocol epoch: got %q want mesh-v1alpha3", ProtocolVersion)
+	if ProtocolVersion != "mesh-v1alpha4" {
+		t.Fatalf("unexpected mesh protocol epoch: got %q want mesh-v1alpha4", ProtocolVersion)
 	}
 	runtime := newTestRuntime(t, 1, newFakeAdapter(TransportWebSocket))
 	hello := &NodeHello{
 		NodeId:          2,
-		ProtocolVersion: "mesh-v1alpha2",
+		ProtocolVersion: "mesh-v1alpha3",
 		Transports: []*TransportCapability{{
 			Transport: TransportWebSocket, InboundEnabled: true, OutboundEnabled: true,
 		}},

@@ -7,29 +7,41 @@ func measurementEnvelope(envelope *ClusterEnvelope) bool {
 		envelope.GetTopologyUpdate() != nil || envelope.GetNodeHello() != nil
 }
 
-// 只降低稳定空闲备用连接的测量发送频率；检查循环仍按 pingInterval
-// 执行。主连接失效、备用承载业务或探测退化后，下一次检查恢复原频率。
-func (r *Runtime) standbyProbeInterval(adj *Adjacency, now time.Time) time.Duration {
-	interval := min(4*r.pingInterval, r.livenessTimeout/3)
-	if interval <= r.pingInterval {
+// probeInterval 只调整发送周期；在途探测的降级和失联期限仍由 sendPing
+// 独立检查。稳定主连接持续提供校时样本，备用连接承载业务后恢复快采样。
+func (r *Runtime) probeInterval(adj *Adjacency, now time.Time) time.Duration {
+	adj.mu.Lock()
+	stable := stableProbeLocked(adj)
+	adj.mu.Unlock()
+	if !stable {
 		return r.pingInterval
 	}
 	r.mu.Lock()
 	primary := r.topologyAdjacencyLocked(adj.RemoteNodeID, nil)
-	if primary == nil || primary == adj {
+	if primary == adj {
+		r.mu.Unlock()
+		return max(r.pingInterval, r.steadyPrimaryProbeInterval)
+	}
+	if primary == nil {
 		r.mu.Unlock()
 		return r.pingInterval
 	}
 	primary.mu.Lock()
-	healthy := primary.samples >= 8 && primary.sendFailures == 0 && !primary.probeDegraded && len(primary.inflightPings) <= 1
+	healthy := stableProbeLocked(primary) && len(primary.inflightPings) <= 1
 	primary.mu.Unlock()
 	r.mu.Unlock()
-	adj.mu.Lock()
-	stable := adj.samples >= 8 && adj.sendFailures == 0 && !adj.probeDegraded && adj.jitterEWMA <= max(50, adj.rttEWMA/4)
-	adj.mu.Unlock()
+	interval := max(r.pingInterval, r.steadyStandbyProbeInterval)
 	activity := adj.lastBusinessActivity.Load()
-	if !healthy || !stable || (activity != 0 && now.UnixNano()-activity < int64(interval)) {
+	if !healthy || (activity != 0 && now.UnixNano()-activity < int64(interval)) {
 		return r.pingInterval
 	}
 	return interval
+}
+
+func stableProbeLocked(adj *Adjacency) bool {
+	return adj.samples >= 8 && adj.sendFailures == 0 && !adj.probeDegraded && adj.jitterEWMA <= max(50, adj.rttEWMA/4)
+}
+
+func (r *Runtime) standbyProbeInterval(adj *Adjacency, now time.Time) time.Duration {
+	return r.probeInterval(adj, now)
 }

@@ -230,7 +230,7 @@ func NewHTTP(service *Service, opts ...HTTPOptions) *HTTP {
 
 // Handler 返回 http.Handler，用于挂载到 HTTP 服务器。
 func (h *HTTP) Handler() http.Handler {
-	return h.mux
+	return gzipMiddleware(h.mux)
 }
 
 // Close 优雅关闭 HTTP 服务：取消持久化事件分发器。

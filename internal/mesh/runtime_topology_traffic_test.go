@@ -31,10 +31,10 @@ func TestQualityPublicationSkipsUnchangedAggregate(t *testing.T) {
 	}
 	// Compare against the last advertisement, so a series of small changes
 	// eventually crosses the publication threshold rather than disappearing.
-	setTestAdjacencyScore(adj, 111, 0)
+	setTestAdjacencyScore(adj, 126, 0)
 	r.scheduleQualityPublish()
 	r.publishQualityIfChanged(context.Background())
-	if got := r.lastUpdate[1].Links[0].CostMs; got != 111 {
+	if got := r.lastUpdate[1].Links[0].CostMs; got != 126 {
 		t.Fatalf("accumulated quality change not published: cost=%d", got)
 	}
 }
@@ -136,7 +136,7 @@ func TestUrgentQualityPublicationBypassesLongWindow(t *testing.T) {
 	}
 }
 
-func TestPeriodicTopologyRefreshBypassesQualityFilter(t *testing.T) {
+func TestPeriodicTopologyRefreshPreservesQualityBaseline(t *testing.T) {
 	r := newTestRuntime(t, 1, newFakeAdapter(TransportWebSocket))
 	r.topologyPublishPeriod = 20 * time.Millisecond
 	r.qualityPublishPeriod = time.Hour
@@ -144,13 +144,86 @@ func TestPeriodicTopologyRefreshBypassesQualityFilter(t *testing.T) {
 	r.ctx, r.cancel = ctx, cancel
 	defer r.Close()
 	conn, peer := newFakeConnPair(TransportWebSocket, "source", "target")
-	r.registerAdjacency(conn, TransportWebSocket, &NodeHello{NodeId: 2}, false)
+	adj := r.registerAdjacency(conn, TransportWebSocket, &NodeHello{NodeId: 2}, false)
+	setTestAdjacencyScore(adj, 100, 0)
 	r.publishLocalTopology(ctx)
 	first := receiveTestEnvelope(t, peer).GetTopologyUpdate()
+	setTestAdjacencyScore(adj, 101, 0)
 	r.wg.Add(1)
 	go r.topologyPublishLoop(ctx)
 	if next := receiveTestEnvelope(t, peer).GetTopologyUpdate(); !TopologyUpdatesEqual(first, next) {
 		t.Fatal("periodic refresh did not retain the unchanged immutable version")
+	}
+	r.mu.Lock()
+	baseline := r.lastUpdate[1]
+	r.mu.Unlock()
+	if baseline.Generation != first.Generation || baseline.Links[0].CostMs != 100 {
+		t.Fatalf("periodic drift replaced published baseline: %+v", baseline)
+	}
+}
+
+func TestTopologyFloodPrunesOriginDirectPeersExceptTombstones(t *testing.T) {
+	for _, tombstone := range []bool{false, true} {
+		t.Run(map[bool]string{false: "direct_peers", true: "tombstone"}[tombstone], func(t *testing.T) {
+			r := newTestRuntime(t, 2, newFakeAdapter(TransportWebSocket))
+			defer r.Close()
+			peers := make(map[int64]*fakeConn)
+			var ingress *Adjacency
+			for _, id := range []int64{1, 3, 4} {
+				conn, peer := newFakeConnPair(TransportWebSocket, "local", "remote")
+				adj := r.registerAdjacency(conn, TransportWebSocket, &NodeHello{NodeId: id}, false)
+				peers[id] = peer
+				if id == 1 {
+					ingress = adj
+				}
+			}
+			update := &TopologyUpdate{OriginNodeId: 1, RuntimeEpoch: 1, Generation: 1,
+				Links: []*LinkAdvertisement{
+					{FromNodeId: 1, ToNodeId: 2, Transport: TransportWebSocket, Established: true},
+					{FromNodeId: 1, ToNodeId: 3, Transport: TransportWebSocket, Established: true},
+				}}
+			if tombstone {
+				update.Links = append(update.Links, &LinkAdvertisement{FromNodeId: 1, ToNodeId: 5, Transport: TransportWebSocket})
+			}
+			r.handleTopologyUpdate(context.Background(), ingress, update)
+			r.wg.Wait()
+			wantDirect := 0
+			if tombstone {
+				wantDirect = 1
+			}
+			if len(peers[1].inbox) != 0 || len(peers[3].inbox) != wantDirect || len(peers[4].inbox) != 1 {
+				t.Fatalf("flood copies origin=%d direct=%d transit=%d", len(peers[1].inbox), len(peers[3].inbox), len(peers[4].inbox))
+			}
+		})
+	}
+}
+
+func TestSteadyPrimaryProbeRecoversFastCadence(t *testing.T) {
+	r := newTestRuntime(t, 1, newFakeAdapter(TransportWebSocket))
+	defer r.Close()
+	conn, _ := newFakeConnPair(TransportWebSocket, "local", "remote")
+	adj := r.registerAdjacency(conn, TransportWebSocket, &NodeHello{NodeId: 2}, false)
+	adj.samples, adj.rttEWMA = 8, 100
+	if got := r.probeInterval(adj, time.Now()); got != 10*time.Second {
+		t.Fatalf("steady primary: %v", got)
+	}
+	for _, state := range []string{"send_failure", "degraded", "jitter", "warmup"} {
+		t.Run(state, func(t *testing.T) {
+			adj.samples, adj.sendFailures, adj.probeDegraded, adj.jitterEWMA = 8, 0, false, 0
+			switch state {
+			case "send_failure":
+				adj.sendFailures = 1
+			case "degraded":
+				adj.probeDegraded = true
+			case "jitter":
+				adj.jitterEWMA = 51
+			case "warmup":
+				adj.samples = 7
+			}
+			if got := r.probeInterval(adj, time.Now()); got != r.pingInterval {
+				t.Fatalf("fast recovery: %v", got)
+			}
+		})
 	}
 }
 

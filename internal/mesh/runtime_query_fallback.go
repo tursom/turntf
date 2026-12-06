@@ -41,10 +41,10 @@ type queryQuality struct {
 	healthy bool
 }
 
-// queryQualityLocked requires adj.mu. Freshness fits the existing eight-second
-// standby cadence, while refusing stale, excessively slow or failing backups.
+// queryQualityLocked requires adj.mu. Freshness accommodates the configured
+// steady standby cadence, while refusing stale, slow or failing backups.
 func (r *Runtime) queryQualityLocked(adj *Adjacency, now time.Time) queryQuality {
-	freshFor := min(r.livenessTimeout/2, max(3*r.pingInterval, 2*min(4*r.pingInterval, r.livenessTimeout/3)))
+	freshFor := min(r.livenessTimeout/2, max(3*r.pingInterval, 2*r.steadyStandbyProbeInterval))
 	fresh := !adj.lastProbeSuccess.IsZero() && !now.Before(adj.lastProbeSuccess) && now.Sub(adj.lastProbeSuccess) <= freshFor
 	// Match the connection score used by bestAdjacencyLocked so the comparison
 	// includes both baseline delay and variability on the actual sending path.

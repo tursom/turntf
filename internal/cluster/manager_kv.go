@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"github.com/hashicorp/raft"
 	"github.com/tursom/turntf/internal/kv"
@@ -37,11 +38,19 @@ func (m *Manager) startKVConsensus() error {
 		kv.WithConsensusSender(func(ctx context.Context, target raft.ServerAddress, payload []byte) error {
 			return m.SendConsensusMessage(ctx, parseConsensusTarget(target), cfg.GroupID, 0, payload)
 		}),
-		kv.WithBinaryConsensus(func(target raft.ServerAddress) bool {
+		kv.WithBinaryConsensus(func(_ raft.ServerAddress) bool {
 			binding := m.MeshRuntime()
-			return binding != nil && binding.Runtime() != nil && binding.Runtime().SupportsConsensusBinaryV1(parseConsensusTarget(target))
+			// mesh-v1alpha4 统一升级后，多跳节点也支持二进制共识和快照正文。
+			return binding != nil && binding.Runtime() != nil
 		}))
-	node, err := kv.NewPersistentNode(kv.NodeOptions{ID: raft.ServerID(strconv.FormatInt(m.cfg.NodeID, 10)), Address: raft.ServerAddress(strconv.FormatInt(m.cfg.NodeID, 10)), Transport: transport}, dataDir)
+	node, err := kv.NewPersistentNode(kv.NodeOptions{
+		ID:                 raft.ServerID(strconv.FormatInt(m.cfg.NodeID, 10)),
+		Address:            raft.ServerAddress(strconv.FormatInt(m.cfg.NodeID, 10)),
+		Transport:          transport,
+		HeartbeatTimeout:   time.Duration(cfg.HeartbeatTimeoutMs) * time.Millisecond,
+		ElectionTimeout:    time.Duration(cfg.ElectionTimeoutMs) * time.Millisecond,
+		LeaderLeaseTimeout: time.Duration(cfg.LeaderLeaseTimeoutMs) * time.Millisecond,
+	}, dataDir)
 	if err != nil {
 		_ = transport.Close()
 		return err

@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/tursom/turntf/internal/app"
 	"github.com/tursom/turntf/internal/mesh"
 	"github.com/tursom/turntf/internal/store"
 	"github.com/tursom/turntf/internal/trace"
@@ -26,6 +27,8 @@ type meshCostSample struct {
 
 // meshMetricsSnapshot 是网格指标的快照集合。
 type meshMetricsSnapshot struct {
+	WireTraffic      []app.ClusterMeshWireTrafficSample
+	DialFailures     map[string]uint64
 	ForwardedPackets []meshMetricSample
 	ForwardedBytes   []meshMetricSample
 	RoutingNoPath    []meshMetricSample
@@ -293,14 +296,52 @@ func (m *Manager) recordMeshNoPath(trafficClass mesh.TrafficClass) {
 // meshMetricsSnapshot 获取网格指标的快照副本。
 func (m *Manager) meshMetricsSnapshot() meshMetricsSnapshot {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	return meshMetricsSnapshot{
+	snapshot := meshMetricsSnapshot{
 		ForwardedPackets: meshMetricSamples(m.meshForwardedPackets),
 		ForwardedBytes:   meshMetricSamples(m.meshForwardedBytes),
 		RoutingNoPath:    meshMetricSamples(m.meshRoutingNoPath),
 		DecisionCost:     meshCostSamples(m.meshRoutingDecisionCost),
 		BridgeForwards:   meshMetricSamples(m.meshBridgeForwards),
 	}
+	m.mu.Unlock()
+	// Runtime 使用独立的指标锁；先释放 Manager 锁，避免嵌套锁和热路径争抢。
+	if binding := m.MeshRuntime(); binding != nil && binding.Runtime() != nil {
+		runtime := binding.Runtime()
+		snapshot.WireTraffic = meshWireTrafficSamples(runtime.WireTrafficSnapshot())
+		failures := runtime.DialFailuresSnapshot()
+		if len(failures) > 0 {
+			snapshot.DialFailures = make(map[string]uint64, len(failures))
+			for transport, count := range failures {
+				snapshot.DialFailures[meshTransportLabel(transport)] += count
+			}
+		}
+	}
+	return snapshot
+}
+
+// meshWireTrafficSamples 转换传输标签并稳定排序，便于比较运维快照。
+func meshWireTrafficSamples(values []mesh.WireTrafficSample) []app.ClusterMeshWireTrafficSample {
+	out := make([]app.ClusterMeshWireTrafficSample, 0, len(values))
+	for _, sample := range values {
+		out = append(out, app.ClusterMeshWireTrafficSample{
+			EnvelopeType: sample.EnvelopeType,
+			Transport:    meshTransportLabel(sample.Transport),
+			Direction:    sample.Direction,
+			Frames:       sample.Frames,
+			Bytes:        sample.Bytes,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.EnvelopeType != b.EnvelopeType {
+			return a.EnvelopeType < b.EnvelopeType
+		}
+		if a.Transport != b.Transport {
+			return a.Transport < b.Transport
+		}
+		return a.Direction < b.Direction
+	})
+	return out
 }
 
 // meshMetricSamples 将map转换为排序的样本切片。

@@ -118,7 +118,7 @@ func TestControlQueryFallbackRejectsUnhealthyOrUnknownBackup(t *testing.T) {
 			case "few_samples":
 				h.backup.samples = 1
 			case "stale":
-				h.backup.lastProbeSuccess = now.Add(-20 * time.Second)
+				h.backup.lastProbeSuccess = now.Add(-h.r.livenessTimeout)
 			case "jitter":
 				h.backup.jitterEWMA = 500
 			case "failures":
@@ -312,6 +312,51 @@ func TestControlQueryFallbackResetsInterruptedDegradation(t *testing.T) {
 		if h.route(at).OutboundTransport != TransportTCPMTLS {
 			t.Fatal("non-continuous poor samples triggered fallback")
 		}
+	}
+}
+
+func TestControlQueryBareSendRechecksBackupQualification(t *testing.T) {
+	for _, response := range []bool{false, true} {
+		t.Run(map[bool]string{false: "request", true: "response"}[response], func(t *testing.T) {
+			h := newQueryFallbackHarness(t)
+			now := time.Now()
+			h.activate(now)
+			caps := []*TransportCapability{{Transport: TransportTCPMTLS, OutboundEnabled: true}, {Transport: TransportWebSocket, OutboundEnabled: true}}
+			h.r.store.ApplyHello(2, &NodeHello{NodeId: 2, Transports: caps})
+			h.r.store.ApplyTopologyUpdate(&TopologyUpdate{OriginNodeId: 1, Generation: 71, Transports: caps, Links: []*LinkAdvertisement{
+				{FromNodeId: 1, ToNodeId: 2, Transport: TransportTCPMTLS, PathClass: PathClassDirect, CostMs: 500, Established: true},
+				{FromNodeId: 1, ToNodeId: 2, Transport: TransportWebSocket, PathClass: PathClassDirect, CostMs: 100, Established: true},
+			}})
+			conn, peer := newFakeConnPair(TransportWebSocket, "new", "new-peer")
+			h.r.registerAdjacency(conn, TransportWebSocket, &NodeHello{NodeId: 2}, false)
+			envelope := &ClusterEnvelope{Body: &ClusterEnvelope_QueryRequest{QueryRequest: &QueryRequest{RequestId: 1}}}
+			var err error
+			if response {
+				envelope = &ClusterEnvelope{Body: &ClusterEnvelope_QueryResponse{QueryResponse: &QueryResponse{RequestId: 1}}}
+				err = h.r.RouteQueryResponse(context.Background(), 2, envelope)
+			} else {
+				err = h.r.RouteEnvelope(context.Background(), 2, envelope)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := receiveTestEnvelope(t, h.backupPeer)
+			if got.GetForwardedPacket() != nil || len(peer.inbox) != 0 || len(h.nativePeer.inbox) != 0 {
+				t.Fatal("bare query bypassed qualified backup")
+			}
+		})
+	}
+}
+
+func TestControlQueryFallbackFreshnessCoversSteadyStandbyCadence(t *testing.T) {
+	h := newQueryFallbackHarness(t)
+	now := time.Now()
+	h.activate(now)
+	h.backup.mu.Lock()
+	h.backup.lastProbeSuccess = now.Add(-h.r.steadyStandbyProbeInterval)
+	h.backup.mu.Unlock()
+	if h.route(now).OutboundTransport != TransportWebSocket {
+		t.Fatal("healthy steady standby expired before its next scheduled probe")
 	}
 }
 

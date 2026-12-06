@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -133,6 +134,87 @@ func TestWebSocketTransportReceiveReturnsErrorAfterRemoteClose(t *testing.T) {
 	if _, err := serverConn.Receive(context.Background()); err == nil {
 		t.Fatal("expected receive error after remote close")
 	}
+}
+
+func TestWebSocketTransportBinaryTrafficRenewsReadDeadline(t *testing.T) {
+	transport := newWebSocketTransport()
+	transport.readTimeout = 150 * time.Millisecond
+	transport.pingInterval = time.Hour // 只允许数据帧续期，不依赖 pong。
+	accepted := make(chan TransportConn, 1)
+	upgradeErrs := make(chan error, 1)
+	server := newIPv4WebSocketTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := transport.Upgrade(w, r)
+		if err != nil {
+			upgradeErrs <- err
+			return
+		}
+		accepted <- conn
+	}))
+	defer server.Close()
+	client, err := transport.Dial(context.Background(), websocketURL(server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	remote := waitForAcceptedTransport(t, accepted, upgradeErrs)
+	defer remote.Close()
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for range 6 {
+		<-ticker.C
+		if err := client.Send(context.Background(), []byte("time-sync")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := remote.Receive(context.Background()); err != nil {
+			t.Fatalf("active binary traffic lost read deadline: %v", err)
+		}
+	}
+	if _, err := remote.Receive(context.Background()); err == nil {
+		t.Fatal("truly silent connection did not expire")
+	}
+}
+
+func TestWebSocketTransportSkipsActivePingsAndKeepsIdleConnectionAlive(t *testing.T) {
+	transport := newWebSocketTransport()
+	transport.pingInterval = 45 * time.Millisecond
+	transport.readTimeout = 2 * time.Second
+	var pings atomic.Int64
+	readDone := make(chan struct{})
+	server := newIPv4WebSocketTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := transport.upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		defer close(readDone)
+		conn.SetPingHandler(func(data string) error {
+			pings.Add(1)
+			return conn.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(time.Second))
+		})
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer server.Close()
+	client, err := transport.Dial(context.Background(), websocketURL(server.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { client.Close(); <-readDone }()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for range 20 {
+		<-ticker.C
+		if err := client.Send(context.Background(), []byte("replication")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if pings.Load() != 0 {
+		t.Fatal("active application traffic sent redundant websocket pings")
+	}
+	waitFor(t, 300*time.Millisecond, func() bool { return pings.Load() > 0 })
 }
 
 func waitForAcceptedTransport(t *testing.T, accepted <-chan TransportConn, errs <-chan error) TransportConn {

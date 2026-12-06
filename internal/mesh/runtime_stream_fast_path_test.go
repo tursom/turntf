@@ -140,7 +140,7 @@ func TestRuntimeRoutesConsensusDirectAsBareEnvelope(t *testing.T) {
 	}
 }
 
-func TestRuntimeRoutesConsensusToLegacyDirectPeerAsForwardedPacket(t *testing.T) {
+func TestRuntimeRoutesConsensusWithoutLegacyCapabilityFlag(t *testing.T) {
 	runtime := newTestRuntime(t, 1, newFakeAdapter(TransportLibP2P))
 	connSource, connTarget := newFakeConnPair(TransportLibP2P, "source", "legacy-target")
 	registerTestAdjacency(runtime, connSource, 2, TransportLibP2P)
@@ -153,13 +153,8 @@ func TestRuntimeRoutesConsensusToLegacyDirectPeerAsForwardedPacket(t *testing.T)
 		t.Fatalf("route consensus to legacy peer: %v", err)
 	}
 	wire := receiveTestEnvelope(t, connTarget)
-	packet := wire.GetForwardedPacket()
-	if packet == nil || packet.GetTrafficClass() != TrafficConsensus {
-		t.Fatalf("legacy peer received unsupported bare consensus: %T", wire.Body)
-	}
-	inner, err := runtime.codec.Decode(packet.GetPayload())
-	if err != nil || inner.GetConsensusMessage() == nil {
-		t.Fatalf("decode legacy consensus payload: envelope=%v err=%v", inner, err)
+	if wire.GetConsensusMessage() == nil || wire.GetForwardedPacket() != nil {
+		t.Fatalf("v1alpha4 peer did not receive bare consensus: %T", wire.Body)
 	}
 }
 
@@ -435,7 +430,7 @@ func TestRuntimeRoutesStreamAcrossTransitWithForwardedEnvelope(t *testing.T) {
 	}
 }
 
-func TestRuntimeKeepsNonStreamTrafficOnForwardingPath(t *testing.T) {
+func TestRuntimeRoutesDirectQueryAsBareEnvelope(t *testing.T) {
 	runtime := newTestRuntime(t, 1, newFakeAdapter(TransportLibP2P))
 	connSource, connTarget := newFakeConnPair(TransportLibP2P, "source", "target")
 	registerTestAdjacency(runtime, connSource, 2, TransportLibP2P)
@@ -449,9 +444,8 @@ func TestRuntimeKeepsNonStreamTrafficOnForwardingPath(t *testing.T) {
 		t.Fatalf("route query: %v", err)
 	}
 	wireEnvelope := receiveTestEnvelope(t, connTarget)
-	packet := wireEnvelope.GetForwardedPacket()
-	if packet == nil || packet.TrafficClass != TrafficControlQuery {
-		t.Fatalf("non-stream traffic bypassed forwarding: %T", wireEnvelope.Body)
+	if wireEnvelope.GetQueryRequest() == nil || wireEnvelope.GetForwardedPacket() != nil {
+		t.Fatalf("direct query was wrapped: %T", wireEnvelope.Body)
 	}
 }
 

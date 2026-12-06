@@ -299,6 +299,8 @@ func (m *Manager) meshStatusSnapshot() app.ClusterMeshStatus {
 	})
 	snapshot := binding.TopologyStore().Snapshot()
 	metrics := m.meshMetricsSnapshot()
+	status.Metrics.WireTraffic = metrics.WireTraffic
+	status.Metrics.DialFailures = metrics.DialFailures
 	for _, sample := range metrics.ForwardedPackets {
 		status.Metrics.ForwardedPackets = append(status.Metrics.ForwardedPackets, app.ClusterMeshMetricSample(sample))
 	}

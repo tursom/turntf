@@ -206,6 +206,10 @@ type ClusterMeshRoute struct {
 
 // ClusterMeshMetrics 包含 Mesh 网络的各类统计指标采样序列。
 type ClusterMeshMetrics struct {
+	// WireTraffic 按信封类型、传输和方向累计的实际编码帧数及字节数。
+	WireTraffic []ClusterMeshWireTrafficSample
+	// DialFailures 按传输累计的拨号失败次数。
+	DialFailures map[string]uint64
 	// ForwardedPackets 转发数据包数量的历史采样序列
 	ForwardedPackets []ClusterMeshMetricSample
 	// ForwardedBytes 转发字节数量的历史采样序列
@@ -216,6 +220,16 @@ type ClusterMeshMetrics struct {
 	DecisionCost []ClusterMeshCostSample
 	// BridgeForwards 经过桥接转发的数据包数量的历史采样序列
 	BridgeForwards []ClusterMeshMetricSample
+}
+
+// ClusterMeshWireTrafficSample 统计实际发送成功或接收解码成功的编码帧；
+// Bytes 包含信封编码和应用层签名，不包含 TCP/TLS 等底层封装。
+type ClusterMeshWireTrafficSample struct {
+	EnvelopeType string `json:"envelope_type"`
+	Transport    string `json:"transport"`
+	Direction    string `json:"direction"`
+	Frames       uint64 `json:"frames"`
+	Bytes        uint64 `json:"bytes"`
 }
 
 // ClusterMeshMetricSample 表示一个数值型指标的时序采样点。

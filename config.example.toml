@@ -133,6 +133,21 @@ disconnect_suspicion_grace_ms = 120000
 # 跨境有随机丢包的链路上 bbr 远好于 cubic。内核不支持时照常建链，实际算法见 /ops/status 的 mesh.adjacencies。
 tcp_congestion_control = ""
 
+# 独立 CP KV 共识组；启用时填写持久目录和奇数个 voter 的持久 node_id。
+[cluster.kv_consensus]
+enabled = false
+group_id = "kv"
+data_dir = "./data/kv"
+# 仅一个 voter 首次启动时设置为 true，已有持久状态时不会重复引导。
+bootstrap = false
+voters = []
+learners = []
+# 0 或省略使用以下默认值；各项范围为 100..60000 毫秒。
+# election >= heartbeat，leader_lease <= heartbeat；默认故障选主约 6–12 秒。
+heartbeat_timeout_ms = 6000
+election_timeout_ms = 6000
+leader_lease_timeout_ms = 3000
+
 # forwarding 控制 mesh 路由的转发能力和费用策略。
 [cluster.forwarding]
 # 是否启用 mesh 转发；不设置时默认 true。

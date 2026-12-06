@@ -10,6 +10,24 @@ func (c *Config) validateKVConsensus() error {
 	if !cfg.Enabled {
 		return nil
 	}
+	for _, timeout := range []struct {
+		name string
+		ms   int64
+	}{
+		{"heartbeat_timeout_ms", cfg.HeartbeatTimeoutMs},
+		{"election_timeout_ms", cfg.ElectionTimeoutMs},
+		{"leader_lease_timeout_ms", cfg.LeaderLeaseTimeoutMs},
+	} {
+		if timeout.ms < 100 || timeout.ms > 60000 {
+			return fmt.Errorf("kv consensus %s must be between 100 and 60000", timeout.name)
+		}
+	}
+	if cfg.ElectionTimeoutMs < cfg.HeartbeatTimeoutMs {
+		return fmt.Errorf("kv consensus election_timeout_ms must be >= heartbeat_timeout_ms")
+	}
+	if cfg.LeaderLeaseTimeoutMs > cfg.HeartbeatTimeoutMs {
+		return fmt.Errorf("kv consensus leader_lease_timeout_ms must be <= heartbeat_timeout_ms")
+	}
 	if cfg.GroupID == "" {
 		return fmt.Errorf("kv consensus group_id cannot be empty")
 	}

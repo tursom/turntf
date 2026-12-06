@@ -148,12 +148,15 @@ type clusterFileConfig struct {
 }
 
 type kvConsensusFileConfig struct {
-	Enabled   bool     `toml:"enabled"`
-	GroupID   string   `toml:"group_id"`
-	DataDir   string   `toml:"data_dir"`
-	Bootstrap bool     `toml:"bootstrap"`
-	Voters    []string `toml:"voters"`
-	Learners  []string `toml:"learners"`
+	Enabled              bool     `toml:"enabled"`
+	GroupID              string   `toml:"group_id"`
+	DataDir              string   `toml:"data_dir"`
+	Bootstrap            bool     `toml:"bootstrap"`
+	Voters               []string `toml:"voters"`
+	Learners             []string `toml:"learners"`
+	HeartbeatTimeoutMs   int64    `toml:"heartbeat_timeout_ms"`
+	ElectionTimeoutMs    int64    `toml:"election_timeout_ms"`
+	LeaderLeaseTimeoutMs int64    `toml:"leader_lease_timeout_ms"`
 }
 
 // clusterForwardingFileConfig 消息转发策略配置。
@@ -536,16 +539,26 @@ func (c serveConfig) runtimeConfig(configPath string) (runtimeServeConfig, error
 	}
 	libP2PCfg := c.Services.LibP2P.runtimeConfig()
 	clusterCfg := cluster.Config{
-		TCPMTLS:                         c.Services.TCPMTLS,
-		TCPCongestionControl:            strings.TrimSpace(c.Cluster.TCPCongestionControl),
-		AdvertisePath:                   cluster.WebSocketPath,
-		ClusterSecret:                   strings.TrimSpace(c.Cluster.Secret),
-		DisconnectSuspicionGraceMs:      disconnectSuspicionGraceMs,
-		Forwarding:                      forwardingCfg,
-		ZeroMQ:                          zeroMQCfg,
-		LibP2P:                          libP2PCfg,
-		Peers:                           peers,
-		KVConsensus:                     cluster.KVConsensusConfig{Enabled: c.Cluster.KVConsensus.Enabled, GroupID: strings.TrimSpace(c.Cluster.KVConsensus.GroupID), DataDir: strings.TrimSpace(c.Cluster.KVConsensus.DataDir), Bootstrap: c.Cluster.KVConsensus.Bootstrap, Voters: trimStringSlice(c.Cluster.KVConsensus.Voters), Learners: trimStringSlice(c.Cluster.KVConsensus.Learners)},
+		TCPMTLS:                    c.Services.TCPMTLS,
+		TCPCongestionControl:       strings.TrimSpace(c.Cluster.TCPCongestionControl),
+		AdvertisePath:              cluster.WebSocketPath,
+		ClusterSecret:              strings.TrimSpace(c.Cluster.Secret),
+		DisconnectSuspicionGraceMs: disconnectSuspicionGraceMs,
+		Forwarding:                 forwardingCfg,
+		ZeroMQ:                     zeroMQCfg,
+		LibP2P:                     libP2PCfg,
+		Peers:                      peers,
+		KVConsensus: cluster.KVConsensusConfig{
+			Enabled:              c.Cluster.KVConsensus.Enabled,
+			GroupID:              strings.TrimSpace(c.Cluster.KVConsensus.GroupID),
+			DataDir:              strings.TrimSpace(c.Cluster.KVConsensus.DataDir),
+			Bootstrap:            c.Cluster.KVConsensus.Bootstrap,
+			Voters:               trimStringSlice(c.Cluster.KVConsensus.Voters),
+			Learners:             trimStringSlice(c.Cluster.KVConsensus.Learners),
+			HeartbeatTimeoutMs:   c.Cluster.KVConsensus.HeartbeatTimeoutMs,
+			ElectionTimeoutMs:    c.Cluster.KVConsensus.ElectionTimeoutMs,
+			LeaderLeaseTimeoutMs: c.Cluster.KVConsensus.LeaderLeaseTimeoutMs,
+		},
 		MessageWindowSize:               messageWindowSize,
 		MaxClockSkewMs:                  maxClockSkewMs,
 		ClockSyncTimeoutMs:              clockSyncTimeoutMs,

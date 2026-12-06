@@ -18,8 +18,8 @@ func TestDefaultLivenessTimeoutIsIndependentFromPingInterval(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	if r.livenessTimeout != 30*time.Second {
-		t.Fatalf("default liveness timeout = %v, want 30s", r.livenessTimeout)
+	if r.livenessTimeout != 90*time.Second {
+		t.Fatalf("default liveness timeout = %v, want 90s", r.livenessTimeout)
 	}
 }
 

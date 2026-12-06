@@ -72,7 +72,7 @@ type sessionDiagnosticConn struct {
 
 func (c *sessionDiagnosticConn) Send(ctx context.Context, p []byte) error {
 	var env mesh.ClusterEnvelope
-	if proto.Unmarshal(p, &env) == nil && env.GetForwardedPacket().GetTrafficClass() == mesh.TrafficControlQuery {
+	if proto.Unmarshal(p, &env) == nil && (env.GetQueryRequest() != nil || env.GetQueryResponse() != nil || env.GetForwardedPacket().GetTrafficClass() == mesh.TrafficControlQuery) {
 		// 人为占用发送时间，随后失败或丢弃请求以独立控制回复等待阶段。
 		timer := time.NewTimer(25 * time.Millisecond)
 		defer timer.Stop()

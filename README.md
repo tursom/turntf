@@ -119,6 +119,8 @@ printf 'secret' | go run ./cmd/turntf hash --stdin
 - **原生 TCP+mTLS**：仅集群使用 `tcp+tls://host:port/nodeID`，严格双向证书与节点身份绑定，默认关闭；启用后优先 TCP，WSS 热备用并自动恢复切回
 - **libp2p**：仅服务节点间通信，不新增业务客户端入口
 
+当前集群协议为 `mesh-v1alpha4`，与 `mesh-v1alpha3` 不互通，需要全集群停机统一升级。客户端协议保持不变。空闲流量策略、指标口径和发布验收见 [空闲流量优化说明](docs/idle-traffic-optimization.md)。
+
 ### 瞬时包
 
 发往 `(node_id, 3)` 的消息为瞬时包：不写事件日志，不参与 Ack / 补拉 / 快照，经 mesh 逐跳转发到目标节点在线用户。支持 `best_effort` 和 `route_retry` 两种模式。
@@ -132,7 +134,7 @@ printf 'secret' | go run ./cmd/turntf hash --stdin
 - `user_id ≤ 1024`：保留区间，普通用户和 channel 从 1025 开始分配
 - `role=channel`：不可登录的组播地址，订阅后接收订阅时间之后的 channel 消息
 - `role=admin`：保留大部分管理能力，但不能创建/提升/修改/删除管理员用户
-- 集群内部 `Envelope` 收发两端均使用 `cluster.secret` 做 HMAC 鉴权
+- 集群握手均使用 `cluster.secret` 做 HMAC 鉴权；TCP+mTLS 在验证证书身份和握手后由 TLS 保护业务帧，其余传输继续逐帧 HMAC 鉴权
 
 **权限矩阵：**
 

@@ -16,8 +16,11 @@ type blockedQueryResponseConn struct {
 
 func (c *blockedQueryResponseConn) Send(ctx context.Context, p []byte) error {
 	env, err := c.codec.Decode(p)
-	if err == nil && env.GetForwardedPacket() != nil {
-		inner, err := c.codec.Decode(env.GetForwardedPacket().Payload)
+	if err == nil {
+		inner := env
+		if env.GetForwardedPacket() != nil {
+			inner, err = c.codec.Decode(env.GetForwardedPacket().Payload)
+		}
 		if err == nil && inner.GetQueryResponse() != nil {
 			select {
 			case c.entered <- struct{}{}:

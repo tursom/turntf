@@ -93,7 +93,7 @@ func TestPresenceDigestRepairAcrossRealDirectNodes(t *testing.T) {
 	source.mu.Lock()
 	delete(source.onlinePresenceByUser, user)
 	source.mu.Unlock()
-	target.repairOnlinePresenceShard(0, false)
+	target.broadcastPresenceDigest()
 	waitFor(t, 2*time.Second, func() bool {
 		p, _ := source.QueryOnlineUserPresence(context.Background(), user)
 		return len(p) == 1 && p[0].ServingNodeID == target.cfg.NodeID
@@ -119,5 +119,55 @@ func TestPresenceControlRejectsMalformedAndStaleMessages(t *testing.T) {
 	m.remoteRuntimeEpochs[base.OriginNodeId] = 101
 	if _, err := m.applyOnlinePresenceUpdate(base); err != nil || len(m.pendingPresenceRepairs) != 0 {
 		t.Fatal("old epoch digest triggered repair")
+	}
+}
+
+func TestPresenceDigestSelfProofClearsSuspicionAndRestartResendsLocalDigest(t *testing.T) {
+	m := newOnlinePresenceUpdateTestManager(t)
+	origin := testNodeID(2)
+	m.remoteRuntimeEpochs[origin], m.onlinePresenceEpochs[origin] = 100, 100
+	key := disconnectSuspicionKey{targetNodeID: origin, runtimeEpoch: 100}
+	m.disconnectSuspicions[key] = disconnectSuspicionState{deadline: time.Now().Add(-time.Second)}
+	digest := &internalproto.OnlinePresenceUpdate{OriginNodeId: origin, RuntimeEpoch: 100, Generation: 1, ShardCount: onlinePresenceShardCount, Mode: internalproto.OnlinePresenceUpdateMode_ONLINE_PRESENCE_UPDATE_MODE_DIGEST, StateDigest: m.presenceDigestLocked(origin)}
+	if err := m.handlePresenceControl(digest); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.disconnectSuspicions) != 0 || len(m.pendingPresenceRepairs) != 0 {
+		t.Fatal("matching digest did not silently prove liveness")
+	}
+	m.presenceDigestTargets = map[int64]struct{}{origin: {}}
+	digest.RuntimeEpoch++
+	if err := m.handlePresenceControl(digest); err != nil {
+		t.Fatal(err)
+	}
+	if _, sent := m.presenceDigestTargets[origin]; sent {
+		t.Fatal("restarted multi-hop peer retained initial local digest marker")
+	}
+}
+
+func TestPresenceInitialDigestReachesNewMultiHopTargetsAndThenStaysSilent(t *testing.T) {
+	a, _, c := startLinearMeshManagers(t)
+	waitForMeshRoute(t, a, c.cfg.NodeID, mesh.TrafficControlCritical)
+	waitFor(t, 3*time.Second, func() bool {
+		c.mu.Lock()
+		_, targetSeen := c.presenceDigestTargets[a.cfg.NodeID]
+		ready := targetSeen && len(c.presenceDigestTargets) == 2 && len(c.presenceFullSending) == 0
+		c.mu.Unlock()
+		a.mu.Lock()
+		hasMirror := a.loggedInUsersByNode[c.cfg.NodeID] != nil
+		a.mu.Unlock()
+		return ready && hasMirror
+	})
+	c.mu.Lock()
+	before, generations := c.presenceSync, c.localPresenceGenerations
+	c.mu.Unlock()
+	for range 10 {
+		c.syncNewPresenceDigestTargets()
+	}
+	c.mu.Lock()
+	after, afterGenerations := c.presenceSync, c.localPresenceGenerations
+	c.mu.Unlock()
+	if before.DigestSent != after.DigestSent || generations != afterGenerations {
+		t.Fatal("stable topology rebuilt or resent initial presence state")
 	}
 }

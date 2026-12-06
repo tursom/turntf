@@ -29,9 +29,9 @@ const (
 	// writeWait 是WebSocket写入的超时时间。
 	writeWait = 10 * time.Second
 	// pingInterval 是WebSocket心跳ping的发送间隔。
-	pingInterval = 15 * time.Second
+	pingInterval = 45 * time.Second
 	// readTimeout 是WebSocket读取的超时时间。
-	readTimeout = 45 * time.Second
+	readTimeout = 135 * time.Second
 	// outboundQueueSize 是每个会话的出站消息队列容量。
 	outboundQueueSize = 128
 	// managerPublishQueue 是Manager级别的事件发布队列容量。
@@ -55,7 +55,7 @@ const (
 	// catchupRetryInterval 是数据追赶重试的间隔。
 	catchupRetryInterval = time.Second
 	// antiEntropyInterval 是反熵（快照摘要）的发送间隔。
-	antiEntropyInterval = 60 * time.Second
+	antiEntropyInterval = 600 * time.Second
 	// snapshotDigestMinInterval 是最近摘要活动后普通摘要发送的最小间隔。
 	snapshotDigestMinInterval = 250 * time.Millisecond
 	// snapshotDigestSweepInterval 是重复排队及失败重试的最小间隔。
@@ -63,7 +63,8 @@ const (
 	// snapshotDigestImmediateAfterRepair 控制在修复后是否立即发送摘要。
 	snapshotDigestImmediateAfterRepair = true
 	// membershipUpdateInterval 是成员资格更新广播的间隔。
-	membershipUpdateInterval = 5 * time.Second
+	membershipUpdateInterval   = 300 * time.Second
+	membershipDebounceInterval = time.Second
 	// discoveryCandidateTTL 是发现的候选节点保留时间。
 	discoveryCandidateTTL = 10 * time.Minute
 	// maxDynamicDiscoveredPeers 是动态发现的最大对等节点数。
@@ -119,6 +120,8 @@ type Manager struct {
 	replicationBatches *replicationBatcher
 	// snapshotDigestWake 合并摘要脏标记与请求状态变化的通知，空闲时不启动定时器。
 	snapshotDigestWake chan struct{}
+	// membershipWake 合并成员与地址变化，稳态仅保留低频兜底广播。
+	membershipWake chan struct{}
 	// ctx 是Manager的生命周期上下文。
 	ctx context.Context
 	// cancel 取消Manager的生命周期上下文。
@@ -144,6 +147,9 @@ type Manager struct {
 	mu sync.Mutex
 	// peers 按节点ID索引的已连接对等节点状态。
 	peers map[int64]*peerState
+	// snapshotRevision 在应用快照前后递增：快照合并不一定推进事件日志序号。
+	snapshotRevision uint64
+	snapshotApplying int
 	// configuredPeers 是配置文件中静态指定的对等节点列表。
 	configuredPeers []*configuredPeer
 	// discoveredPeers 是通过发现协议动态发现的节点（按URL索引）。
@@ -214,7 +220,8 @@ type Manager struct {
 	presenceWake chan struct{}
 	// pendingPresenceRepairs 合并摘要修复控制任务，网络发送由 presenceLoop 执行。
 	pendingPresenceRepairs map[presenceRepairKey]struct{}
-	presenceFullSending    map[int64]bool // 每个目标最多一个完整修复发送任务。
+	presenceFullSending    map[int64]bool     // 每个目标最多一个完整修复发送任务。
+	presenceDigestTargets  map[int64]struct{} // 本轮运行中已成功发送初始摘要的拓扑节点。
 	presenceSync           app.ClusterPresenceSyncStatus
 	// onlinePresenceByUser 按用户键聚合的在线节点存在信息。
 	onlinePresenceByUser map[store.UserKey]map[int64]store.OnlineNodePresence
@@ -355,6 +362,15 @@ type peerState struct {
 	snapshotDigestImmediate bool
 	// snapshotDigestGeneration 防止发送期间的新脏标记被旧一轮发送清除。
 	snapshotDigestGeneration uint64
+	// 清洁基线必须同时包含远端进度和修复版本，不能只检查本地事件序号。
+	lastCleanSnapshotSeq         int64
+	lastCleanSnapshotAt          time.Time
+	lastCleanSnapshotRemote      map[int64]uint64
+	lastCleanSnapshotRemoteEpoch uint64
+	lastCleanSnapshotRevision    uint64
+	lastCleanSnapshotGeneration  uint64
+	lastCleanSnapshotSession     *session
+	snapshotRepairFailures       map[string]*snapshotRepairFailure
 }
 
 // session 表示与单个对等节点的传输层连接及其协议状态。
@@ -487,6 +503,7 @@ func NewManager(cfg Config, st *store.Store) (*Manager, error) {
 		mux:                        http.NewServeMux(),
 		publishCh:                  make(chan store.Event, managerPublishQueue),
 		snapshotDigestWake:         make(chan struct{}, 1),
+		membershipWake:             make(chan struct{}, 1),
 		replicationBatches:         newReplicationBatcher(),
 		peers:                      make(map[int64]*peerState, len(cfg.Peers)),
 		configuredPeers:            configuredPeers,

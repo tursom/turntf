@@ -18,7 +18,7 @@ import (
 const (
 	onlinePresenceShardCount         = 16
 	onlinePresenceDeltaFlushInterval = 50 * time.Millisecond
-	onlinePresenceRepairInterval     = 500 * time.Millisecond
+	onlinePresenceDigestInterval     = 60 * time.Second
 	onlinePresenceDeltaBatchSize     = 256
 )
 
@@ -479,24 +479,21 @@ func (m *Manager) wakePresenceLoop() {
 	}
 }
 
-// broadcastOnlinePresence 立即广播一个权威分片，用于邻接建立和连接怀疑自证。
-// 其余分片仍由 500ms 轮转任务在 8 秒内补齐。
+// broadcastOnlinePresence 用摘要完成邻接建立和连接怀疑自证；缺失状态按需修复。
 func (m *Manager) broadcastOnlinePresence() {
-	m.broadcastAuthoritativePresenceShard(0)
+	m.broadcastPresenceDigest()
 }
 
 // presenceLoop 是在线状态增量、权威分片校验和断开连接怀疑清理的后台循环。
 func (m *Manager) presenceLoop() {
 	defer m.wg.Done()
 
-	repairTicker := time.NewTicker(onlinePresenceRepairInterval)
-	defer repairTicker.Stop()
+	digestTicker := time.NewTicker(onlinePresenceDigestInterval)
+	defer digestTicker.Stop()
 	suspicionTicker := time.NewTicker(disconnectSuspicionSweepInterval)
 	defer suspicionTicker.Stop()
 	var flushTimer *time.Timer
 	var flushTimerC <-chan time.Time
-	nextRepairShard := 0
-	repairRound := 0
 
 	for {
 		select {
@@ -515,14 +512,10 @@ func (m *Manager) presenceLoop() {
 			flushTimerC = nil
 			m.flushOnlinePresenceDeltas()
 			m.flushPresenceRepairs()
-		case <-repairTicker.C:
-			// 新邻居仍每8秒校验一次内容，且每64秒保留一轮完整修复。
-			m.repairOnlinePresenceShard(nextRepairShard, repairRound%8 == 7)
-			nextRepairShard = (nextRepairShard + 1) % onlinePresenceShardCount
-			if nextRepairShard == 0 {
-				repairRound++
-			}
+		case <-digestTicker.C:
+			m.broadcastPresenceDigest()
 		case <-suspicionTicker.C:
+			m.syncNewPresenceDigestTargets()
 			m.expireDisconnectSuspicions(time.Now().UTC())
 		}
 	}
@@ -661,12 +654,12 @@ func (m *Manager) forwardOnlinePresence(update *internalproto.OnlinePresenceUpda
 }
 
 // sendOnlinePresence 向单个目标节点发送在线状态更新。
-func (m *Manager) sendOnlinePresence(targetNodeID int64, update *internalproto.OnlinePresenceUpdate) {
+func (m *Manager) sendOnlinePresence(targetNodeID int64, update *internalproto.OnlinePresenceUpdate) bool {
 	if m == nil || targetNodeID <= 0 || update == nil {
-		return
+		return false
 	}
 	if m.MeshRuntime() == nil {
-		return
+		return false
 	}
 	m.mu.Lock()
 	ctx := m.ctx
@@ -675,7 +668,7 @@ func (m *Manager) sendOnlinePresence(targetNodeID int64, update *internalproto.O
 		ctx = context.Background()
 	}
 	if ctx.Err() != nil {
-		return
+		return false
 	}
 	if err := m.routeMeshPresenceUpdate(ctx, targetNodeID, update); err != nil {
 		m.logDebug("mesh_online_presence_forward_failed").
@@ -687,7 +680,9 @@ func (m *Manager) sendOnlinePresence(targetNodeID int64, update *internalproto.O
 		}
 	} else {
 		m.recordPresenceSync(update, true)
+		return true
 	}
+	return false
 }
 
 // retryOnlinePresenceForward 延迟重试在线状态更新的转发。

@@ -23,6 +23,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -261,12 +262,16 @@ type RuntimeOptions struct {
 	HelloTimeout time.Duration
 	// DialRetryInterval 拨号重试间隔，默认 1 秒。
 	DialRetryInterval time.Duration
+	// MaxDialRetryInterval 限制连续拨号或握手失败后的指数退避。
+	MaxDialRetryInterval time.Duration
 	// PingInterval 心跳/链路测量间隔，默认 2 秒。
-	PingInterval time.Duration
-	// LivenessTimeout 是等待匹配链路探测响应的最长时间，默认 30 秒。
+	PingInterval               time.Duration
+	SteadyPrimaryProbeInterval time.Duration
+	SteadyStandbyProbeInterval time.Duration
+	// LivenessTimeout 是等待匹配链路探测响应的最长时间，默认 90 秒。
 	// 它独立于测量频率，避免短时写队列拥塞被误判为半开连接。
 	LivenessTimeout time.Duration
-	// TopologyPublishPeriod 拓扑公告定期发布周期间隔，默认 30 秒。
+	// TopologyPublishPeriod 拓扑公告定期发布周期间隔，默认 300 秒。
 	TopologyPublishPeriod time.Duration
 	// Now 时间获取函数，用于测试时注入固定时间。
 	Now func() time.Time
@@ -304,14 +309,17 @@ type Runtime struct {
 	adjacencyObserver      AdjacencyObserver           // 邻接变化观察者
 
 	// ---- 定时器/时间参数 ----
-	queryResponseSlots    chan struct{}    // mu: bounded asynchronous response sends.
-	helloTimeout          time.Duration    // 握手超时时间
-	dialRetryInterval     time.Duration    // 拨号失败后的重试间隔
-	pingInterval          time.Duration    // 心跳探测间隔
-	livenessTimeout       time.Duration    // 探测响应超时，超过后关闭半开邻接
-	topologyPublishPeriod time.Duration    // 拓扑公告定期发布周期
-	qualityPublishPeriod  time.Duration    // 普通 RTT/jitter 变化的合并周期
-	now                   func() time.Time // 时间获取函数（可注入）
+	queryResponseSlots         chan struct{} // mu: bounded asynchronous response sends.
+	helloTimeout               time.Duration // 握手超时时间
+	dialRetryInterval          time.Duration // 拨号失败后的重试间隔
+	maxDialRetryInterval       time.Duration
+	steadyPrimaryProbeInterval time.Duration
+	steadyStandbyProbeInterval time.Duration
+	pingInterval               time.Duration    // 心跳探测间隔
+	livenessTimeout            time.Duration    // 探测响应超时，超过后关闭半开邻接
+	topologyPublishPeriod      time.Duration    // 拓扑公告定期发布周期
+	qualityPublishPeriod       time.Duration    // 普通 RTT/jitter 变化的合并周期
+	now                        func() time.Time // 时间获取函数（可注入）
 
 	// ---- 传输适配器 ----
 	adapters     []TransportAdapter                 // 已注册的传输适配器列表
@@ -322,6 +330,7 @@ type Runtime struct {
 	topologyPublishMu sync.Mutex         // 串行化快照与版本分配，不覆盖网络发送
 	started           bool               // 是否已启动（保证 Start 最多被调用一次）
 	closed            bool               // 是否已关闭
+	done              chan struct{}      // 即使未 Start，也能中断拓扑重试等待。
 	ctx               context.Context    // 运行时的根 Context，在 Start 时创建，Close 时取消
 	cancel            context.CancelFunc // 用于取消根 Context 的函数
 	wg                sync.WaitGroup     // 等待所有后台 goroutine 退出的同步原语
@@ -352,6 +361,9 @@ type Runtime struct {
 	packetID      atomic.Uint64 // 转发数据包 ID 生成器（原子递增）
 	qualityDirty  atomic.Bool   // 成本变化由拓扑发布循环合并处理
 	qualitySignal chan struct{} // 容量为1，避免热路径等待广播
+	wireMetricsMu sync.Mutex
+	wireTraffic   map[WireTrafficKey]WireTrafficSample
+	dialFailures  map[TransportKind]uint64
 }
 
 // adjacencyKey 是邻接关系在三元组（节点ID、传输类型、连接提示）下的唯一键。
@@ -517,7 +529,7 @@ func (adj *Adjacency) minRTTLocked() (float64, bool) {
 //   - TopologyStore: 内存存储
 //   - HelloTimeout: 5 秒
 //   - PingInterval: 2 秒
-//   - TopologyPublishPeriod: 30 秒
+//   - TopologyPublishPeriod: 300 秒
 //   - 初始生成号: max(持久化值, 当前时间戳毫秒)
 func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 	if opts.LocalNodeID <= 0 {
@@ -575,17 +587,33 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 	if dialRetryInterval <= 0 {
 		dialRetryInterval = time.Second
 	}
+	maxDialRetryInterval := opts.MaxDialRetryInterval
+	if maxDialRetryInterval <= 0 {
+		maxDialRetryInterval = 60 * time.Second
+		if dialRetryInterval < 200*time.Millisecond {
+			maxDialRetryInterval = min(maxDialRetryInterval, 8*dialRetryInterval)
+		}
+	}
+	maxDialRetryInterval = max(maxDialRetryInterval, dialRetryInterval)
 	pingInterval := opts.PingInterval
 	if pingInterval <= 0 {
 		pingInterval = 2 * time.Second
 	}
 	livenessTimeout := opts.LivenessTimeout
 	if livenessTimeout <= 0 {
-		livenessTimeout = 30 * time.Second
+		livenessTimeout = 90 * time.Second
+	}
+	steadyPrimary := opts.SteadyPrimaryProbeInterval
+	if steadyPrimary <= 0 {
+		steadyPrimary = min(5*pingInterval, livenessTimeout/6)
+	}
+	steadyStandby := opts.SteadyStandbyProbeInterval
+	if steadyStandby <= 0 {
+		steadyStandby = min(15*pingInterval, livenessTimeout/3)
 	}
 	publishPeriod := opts.TopologyPublishPeriod
 	if publishPeriod <= 0 {
-		publishPeriod = 30 * time.Second
+		publishPeriod = 300 * time.Second
 	}
 	now := opts.Now
 	if now == nil {
@@ -619,41 +647,45 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 	}
 
 	runtime := &Runtime{
-		localNodeID:            opts.LocalNodeID,
-		localRuntimeEpoch:      opts.LocalRuntimeEpoch,
-		policy:                 policy,
-		store:                  store,
-		codec:                  codec,
-		signer:                 signer,
-		verifier:               verifier,
-		persistence:            opts.GenerationPersistence,
-		classifier:             classifier,
-		envelopeHandler:        opts.EnvelopeHandler,
-		queryHandler:           opts.QueryHandler,
-		forwardedPacketHandler: opts.ForwardedPacketHandler,
-		forwardingObserver:     opts.ForwardingObserver,
-		timeSyncObserver:       opts.TimeSyncObserver,
-		adjacencyObserver:      opts.AdjacencyObserver,
-		helloTimeout:           helloTimeout,
-		dialRetryInterval:      dialRetryInterval,
-		pingInterval:           pingInterval,
-		livenessTimeout:        livenessTimeout,
-		topologyPublishPeriod:  publishPeriod,
-		qualityPublishPeriod:   5 * time.Second,
-		now:                    now,
-		adapters:               opts.Adapters,
-		adapterByKnd:           adapterByKnd,
-		adjByConn:              make(map[TransportConn]*Adjacency),
-		adjByKey:               make(map[adjacencyKey]map[TransportConn]*Adjacency),
-		adjByRoute:             make(map[routeAdjacencyKey][]*Adjacency),
-		directStreamAffinity:   make(map[directStreamAffinityKey]directStreamAffinityEntry),
-		knownGeneration:        make(map[int64]uint64),
-		knownRuntimeEpoch:      make(map[int64]uint64),
-		seenFlood:              make(map[floodKey]struct{}),
-		lastUpdate:             make(map[int64]*TopologyUpdate),
-		dialSeeds:              dialSeeds,
-		generation:             initialGeneration,
-		qualitySignal:          make(chan struct{}, 1),
+		localNodeID:                opts.LocalNodeID,
+		localRuntimeEpoch:          opts.LocalRuntimeEpoch,
+		policy:                     policy,
+		store:                      store,
+		codec:                      codec,
+		signer:                     signer,
+		verifier:                   verifier,
+		persistence:                opts.GenerationPersistence,
+		classifier:                 classifier,
+		envelopeHandler:            opts.EnvelopeHandler,
+		queryHandler:               opts.QueryHandler,
+		forwardedPacketHandler:     opts.ForwardedPacketHandler,
+		forwardingObserver:         opts.ForwardingObserver,
+		timeSyncObserver:           opts.TimeSyncObserver,
+		adjacencyObserver:          opts.AdjacencyObserver,
+		helloTimeout:               helloTimeout,
+		dialRetryInterval:          dialRetryInterval,
+		maxDialRetryInterval:       maxDialRetryInterval,
+		steadyPrimaryProbeInterval: max(pingInterval, steadyPrimary),
+		steadyStandbyProbeInterval: max(pingInterval, steadyStandby),
+		pingInterval:               pingInterval,
+		livenessTimeout:            livenessTimeout,
+		topologyPublishPeriod:      publishPeriod,
+		qualityPublishPeriod:       30 * time.Second,
+		now:                        now,
+		adapters:                   opts.Adapters,
+		adapterByKnd:               adapterByKnd,
+		adjByConn:                  make(map[TransportConn]*Adjacency),
+		adjByKey:                   make(map[adjacencyKey]map[TransportConn]*Adjacency),
+		adjByRoute:                 make(map[routeAdjacencyKey][]*Adjacency),
+		directStreamAffinity:       make(map[directStreamAffinityKey]directStreamAffinityEntry),
+		knownGeneration:            make(map[int64]uint64),
+		knownRuntimeEpoch:          make(map[int64]uint64),
+		seenFlood:                  make(map[floodKey]struct{}),
+		lastUpdate:                 make(map[int64]*TopologyUpdate),
+		dialSeeds:                  dialSeeds,
+		generation:                 initialGeneration,
+		qualitySignal:              make(chan struct{}, 1),
+		done:                       make(chan struct{}),
 	}
 	if runtime.localRuntimeEpoch == 0 {
 		runtime.localRuntimeEpoch = uint64(now().UnixNano())
@@ -777,8 +809,8 @@ func keyForDialSeed(seed DialSeed) dialSeedKey {
 }
 
 // RouteEnvelope 将一个内部 Mesh Envelope 通过网格路由。这是发送端生成
-// 消息的标准入口。点对点流在目标存在已建立的直连邻接时直接发送原始
-// Envelope；其他流量以及没有直连的点对点流仍包装为 ForwardedPacket。
+// 消息的标准入口。直连路由发送顶层 Envelope；多跳以及显式携带轨迹
+// 的复制消息使用 ForwardedPacket。点对点流另外遵守逐流的路径固定约束。
 //
 // 参数 targetNodeID 为目标节点在 Mesh 网络中的 ID。
 // 返回 ErrRuntimeClosed 如果运行时已关闭，或 ErrNoRoute 如果无法到达目标。
@@ -826,14 +858,23 @@ func (r *Runtime) RouteEnvelope(ctx context.Context, targetNodeID int64, envelop
 		// Direct paths avoid stale forwarding routes during convergence. A WSS
 		// adjacency may be slower than the planned transit path (for example,
 		// through a CDN), so use it directly only when the planner selects it or
-		// has no route yet. Legacy peers silently ignore bare consensus envelopes.
-		if adj := r.bestDirectAdjacency(targetNodeID); adj != nil && adj.Hello.GetDirectConsensusSupported() {
+		// has no route yet. All admitted mesh-v1alpha4 peers support bare frames.
+		if adj := r.bestDirectAdjacency(targetNodeID); adj != nil {
 			if adj.Transport != TransportWebSocket {
 				return r.sendEnvelopeCtx(ctx, adj.Conn, envelope, r.helloTimeout)
 			}
 			decision, routed := r.DescribeRoute(targetNodeID, TrafficConsensus)
 			if !routed ||
 				(decision.NextHopNodeID == targetNodeID && decision.OutboundTransport == adj.Transport) {
+				return r.sendEnvelopeCtx(ctx, adj.Conn, envelope, r.helloTimeout)
+			}
+		}
+	} else if len(traceIDsForEnvelope(envelope)) == 0 {
+		if decision, ok := r.DescribeRoute(targetNodeID, trafficClass); ok && decision.NextHopNodeID == targetNodeID {
+			// Repeat query-backup qualification at send time, as SendPacket does.
+			// A new zero-sample sibling must not displace the measured fallback.
+			packet := &ForwardedPacket{SourceNodeId: r.localNodeID, TargetNodeId: targetNodeID, TrafficClass: trafficClass}
+			if adj := r.packetAdjacency(targetNodeID, decision.OutboundTransport, packet); adj != nil {
 				return r.sendEnvelopeCtx(ctx, adj.Conn, envelope, r.helloTimeout)
 			}
 		}
@@ -1380,6 +1421,9 @@ func (r *Runtime) Close() error {
 		return nil
 	}
 	r.closed = true
+	if r.done != nil {
+		close(r.done)
+	}
 	cancel := r.cancel
 	clear(r.directStreamAffinity)
 	conns := make([]TransportConn, 0, len(r.adjByConn))
@@ -1480,26 +1524,35 @@ func (r *Runtime) acceptLoop(ctx context.Context, adapter TransportAdapter) {
 
 // dialSeedLoop 周期性地尝试对指定种子进行出站拨号，直到上下文取消
 // 或拨号成功。连接建立后由 runConn 管理生命周期；连接断开后继续重试。
-// 重试间隔由 dialRetryInterval 配置。
+// 连续失败在初始间隔和上限之间指数退避，并用抖动分散集群重连。
 func (r *Runtime) dialSeedLoop(ctx context.Context, seed DialSeed) {
 	defer r.wg.Done()
 	if strings.TrimSpace(seed.Endpoint) == "" {
 		return
 	}
-	for {
+	backoff := r.dialRetryInterval
+	for ctx.Err() == nil {
 		adapter := r.adapterForKind(seed.Transport)
 		if adapter == nil {
 			return
 		}
 		conn, err := adapter.Dial(ctx, seed.Endpoint)
 		if err == nil && conn != nil {
-			r.runConn(ctx, adapter.Kind(), conn, false)
+			if r.runConn(ctx, adapter.Kind(), conn, false) {
+				backoff = r.dialRetryInterval
+			}
+		} else {
+			r.recordDialFailure(seed.Transport)
 		}
+		delay := time.Duration(float64(backoff) * (0.8 + rand.Float64()*0.4))
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(r.dialRetryInterval):
+		case <-timer.C:
 		}
+		backoff = min(backoff*2, r.maxDialRetryInterval)
 	}
 }
 
@@ -1533,33 +1586,33 @@ func (r *Runtime) handleConn(ctx context.Context, kind TransportKind, conn Trans
 // 当读取循环退出（连接断开或上下文取消）时，执行清理：
 //   - 调用 onAdjacencyLost 处理邻接丢失。
 //   - 连接由 deferred conn.Close() 关闭。
-func (r *Runtime) runConn(ctx context.Context, kind TransportKind, conn TransportConn, inbound bool) {
+func (r *Runtime) runConn(ctx context.Context, kind TransportKind, conn TransportConn, inbound bool) (established bool) {
 	defer func() {
 		_ = conn.Close()
 	}()
 
 	if err := r.sendHello(ctx, conn, kind); err != nil {
-		return
+		return false
 	}
 	envelope, hello, raw, err := r.readHello(ctx, conn, kind)
 	if err != nil {
-		return
+		return false
 	}
 	if err := r.verifier.Verify(envelope, raw); err != nil {
-		return
+		return false
 	}
 	if err := r.validateRemoteHello(hello, kind); err != nil {
-		return
+		return false
 	}
 	if kind == TransportTCPMTLS {
 		identity, ok := conn.(interface{ AuthenticatedNodeID() int64 })
 		if !ok || identity.AuthenticatedNodeID() != hello.NodeId {
-			return
+			return false
 		}
 	}
 	adj := r.registerAdjacency(conn, kind, hello, inbound)
 	if adj == nil {
-		return
+		return false
 	}
 	defer r.onAdjacencyLost(adj)
 
@@ -1582,6 +1635,7 @@ func (r *Runtime) runConn(ctx context.Context, kind TransportKind, conn Transpor
 	}()
 
 	r.readLoop(ctx, adj)
+	return true
 }
 
 // sendHello 构造本地的 NodeHello 消息并通过指定连接发送。
@@ -1606,13 +1660,23 @@ func (r *Runtime) sendEnvelopeCtx(ctx context.Context, conn TransportConn, envel
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	encoded, err := r.codec.Encode(envelope)
+	toEncode := envelope
+	if conn.Transport() == TransportTCPMTLS && envelope.GetNodeHello() == nil && len(envelope.GetHmac()) > 0 {
+		// A handler may reuse a decoded envelope. Omit its old signature without
+		// mutating the caller's message or carrying redundant bytes over mTLS.
+		toEncode = proto.Clone(envelope).(*ClusterEnvelope)
+		toEncode.Hmac = nil
+	}
+	encoded, err := r.codec.Encode(toEncode)
 	if err != nil {
 		return err
 	}
-	signed, err := r.signer.Sign(envelope, encoded)
-	if err != nil {
-		return err
+	signed := encoded
+	if conn.Transport() != TransportTCPMTLS || envelope.GetNodeHello() != nil {
+		signed, err = r.signer.Sign(envelope, encoded)
+		if err != nil {
+			return err
+		}
 	}
 	sendCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -1622,6 +1686,9 @@ func (r *Runtime) sendEnvelopeCtx(ctx context.Context, conn TransportConn, envel
 	} else {
 		sendErr = conn.Send(sendCtx, signed)
 	}
+	if sendErr == nil {
+		r.recordWireTraffic(envelope, conn.Transport(), "tx", len(signed))
+	}
 	if sendErr == nil && !measurementEnvelope(envelope) {
 		r.mu.Lock()
 		if adj := r.adjByConn[conn]; adj != nil {
@@ -1629,7 +1696,9 @@ func (r *Runtime) sendEnvelopeCtx(ctx context.Context, conn TransportConn, envel
 		}
 		r.mu.Unlock()
 	}
-	if (envelope.GetStreamFrame() != nil || envelope.GetForwardedPacket() != nil) && ctx.Err() == nil && !errors.Is(sendErr, context.Canceled) {
+	// Direct business frames need the same activity/failure accounting as
+	// forwarded frames, so removing the wrapper cannot hide a degraded link.
+	if !measurementEnvelope(envelope) && ctx.Err() == nil && !errors.Is(sendErr, context.Canceled) {
 		r.recordAdjacencySendBytes(conn, len(signed), sendErr)
 	}
 	return sendErr
@@ -1692,11 +1761,11 @@ func (r *Runtime) readHello(ctx context.Context, conn TransportConn, kind Transp
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	r.recordWireTraffic(envelope, kind, "rx", len(raw))
 	body, ok := envelope.Body.(*ClusterEnvelope_NodeHello)
 	if !ok || body.NodeHello == nil {
 		return nil, nil, nil, ErrHelloRejected
 	}
-	_ = kind
 	return envelope, body.NodeHello, raw, nil
 }
 
@@ -1911,8 +1980,11 @@ func (r *Runtime) readLoop(ctx context.Context, adj *Adjacency) {
 		if err != nil {
 			return
 		}
-		if err := r.verifier.Verify(envelope, data); err != nil {
-			return
+		r.recordWireTraffic(envelope, adj.Transport, "rx", len(data))
+		if adj.Transport != TransportTCPMTLS || envelope.GetNodeHello() != nil {
+			if err := r.verifier.Verify(envelope, data); err != nil {
+				return
+			}
 		}
 		if !measurementEnvelope(envelope) {
 			adj.lastBusinessActivity.Store(time.Now().UnixNano())
@@ -1999,6 +2071,21 @@ func (r *Runtime) dispatchEnvelope(ctx context.Context, adj *Adjacency, envelope
 			LastHopNodeId:    adj.RemoteNodeID,
 			IngressTransport: adj.Transport,
 		}, envelope)
+	case *ClusterEnvelope_QueryRequest, *ClusterEnvelope_QueryResponse,
+		*ClusterEnvelope_ReplicationBatch, *ClusterEnvelope_PullRequest, *ClusterEnvelope_ReplicationAck,
+		*ClusterEnvelope_SnapshotManifest, *ClusterEnvelope_SnapshotChunk,
+		*ClusterEnvelope_MembershipUpdate, *ClusterEnvelope_PresenceUpdate, *ClusterEnvelope_ConnectivityRumor,
+		*ClusterEnvelope_RouteDiagnostic:
+		packet := &ForwardedPacket{
+			SourceNodeId: adj.RemoteNodeID, TargetNodeId: r.localNodeID,
+			TrafficClass: r.classifier.Classify(envelope), LastHopNodeId: adj.RemoteNodeID,
+			IngressTransport: adj.Transport,
+		}
+		if r.envelopeHandler != nil {
+			_ = r.envelopeHandler(ctx, packet, envelope)
+		} else if (envelope.GetQueryRequest() != nil || envelope.GetQueryResponse() != nil) && r.queryHandler != nil {
+			_ = r.queryHandler(ctx, packet, envelope)
+		}
 	default:
 		// 其他 Envelope 类型由后续阶段的处理逻辑覆盖。
 	}
@@ -2053,8 +2140,8 @@ func (r *Runtime) publishLocalTopology(ctx context.Context) {
 }
 
 func (r *Runtime) publishTopology(ctx context.Context, force, qualityOnly bool) {
-	// A generation identifies one immutable advertisement. Periodic refreshes
-	// also need a new generation when metrics changed below the RTT threshold.
+	// A generation identifies one immutable advertisement. Small metric drift
+	// must preserve both its generation and the last published quality baseline.
 	// Serialize preparation/persistence only; a slow peer must not hold this
 	// lock while sending the advertisement to the other peers.
 	r.topologyPublishMu.Lock()
@@ -2065,12 +2152,22 @@ func (r *Runtime) publishTopology(ctx context.Context, force, qualityOnly bool) 
 	}
 	r.mu.Lock()
 	previous := r.lastUpdate[r.localNodeID]
-	// Measurement changes may affect only a worse parallel adjacency. Compare
-	// the aggregate against the last advertisement before allocating a version
-	// or flooding. Periodic refresh and structural events bypass this filter.
-	if qualityOnly && !topologyQualityChanged(previous, update) {
+	if !force && previous != nil && !topologyQualityChanged(previous, update) {
+		var peers []int64
+		if !qualityOnly {
+			seen := make(map[int64]bool)
+			for _, adj := range r.adjByConn {
+				if !seen[adj.RemoteNodeID] {
+					seen[adj.RemoteNodeID] = true
+					peers = append(peers, adj.RemoteNodeID)
+				}
+			}
+		}
 		r.mu.Unlock()
 		r.topologyPublishMu.Unlock()
+		for _, peer := range peers {
+			r.queueTopologyFloodNode(peer, previous)
+		}
 		return
 	}
 	changed := force || previous == nil
@@ -2271,12 +2368,24 @@ func (r *Runtime) handleTopologyUpdate(ctx context.Context, ingress *Adjacency, 
 	r.seenFlood[key] = struct{}{}
 	r.lastUpdate[update.OriginNodeId] = update
 	targets := make([]int64, 0, len(r.adjByConn))
+	originDirectPeers := make(map[int64]bool)
+	hasTombstone := false
+	for _, link := range update.Links {
+		if !link.Established {
+			hasTombstone = true
+		} else {
+			originDirectPeers[link.ToNodeId] = true
+		}
+	}
 	seenPeers := make(map[int64]bool)
 	for _, adj := range r.adjByConn {
 		// Every transport carries the same origin/version. Echoing it over
 		// another connection to the sender (or back to its origin) only burns
 		// bandwidth: those nodes already possess this immutable advertisement.
 		if adj.RemoteNodeID == update.OriginNodeId || (ingress != nil && adj.RemoteNodeID == ingress.RemoteNodeID) {
+			continue
+		}
+		if !hasTombstone && originDirectPeers[adj.RemoteNodeID] {
 			continue
 		}
 		if seenPeers[adj.RemoteNodeID] {
@@ -2309,8 +2418,9 @@ func (r *Runtime) replayCachedTopology(ctx context.Context, adj *Adjacency) {
 	}
 	r.mu.Unlock()
 	for _, update := range updates {
-		envelope := &ClusterEnvelope{Body: &ClusterEnvelope_TopologyUpdate{TopologyUpdate: update}}
-		_ = r.sendEnvelopeCtx(ctx, adj.Conn, envelope, r.helloTimeout)
+		// Replay shares the bounded per-peer mailbox. Reading must start even
+		// when both ends have more cached updates than their write queues hold.
+		r.queueTopologyFloodNode(adj.RemoteNodeID, update)
 	}
 }
 
@@ -2359,7 +2469,7 @@ func (r *Runtime) sendPing(ctx context.Context, adj *Adjacency) {
 	id := r.pingID.Add(1)
 	now := r.now().UnixMilli()
 	monotonicNow := time.Now()
-	interval := r.standbyProbeInterval(adj, monotonicNow)
+	interval := r.probeInterval(adj, monotonicNow)
 	adj.mu.Lock()
 	// 一次只保留一个探测。其他业务帧不能替代匹配的 TimeSyncResponse。
 	if len(adj.inflightPings) > 0 {
@@ -2533,9 +2643,9 @@ func (r *Runtime) runtimeContext() context.Context {
 //
 // 变更判定规则：
 //  1. 如果前后相等，不触发。
-//  2. 如果差值 >= 10ms（绝对阈值），触发。
+//  2. 如果差值 >= 25ms（绝对阈值），触发。
 //  3. 如果之前发布值为 0，新值 >= 2ms 时触发。
-//  4. 否则，变化比例 >= 25% 时触发。
+//  4. 否则，变化比例 >= 30% 时触发。
 //
 // 此函数防止 RTT 采样的小抖动导致拓扑广播的频繁波动。
 func linkCostChangedMeaningfully(prev, next int64) bool {
@@ -2546,11 +2656,11 @@ func linkCostChangedMeaningfully(prev, next int64) bool {
 	if diff < 0 {
 		diff = -diff
 	}
-	if diff >= 10 {
+	if diff >= 25 {
 		return true
 	}
 	if prev == 0 {
 		return next >= 2
 	}
-	return diff*100/prev >= 25
+	return diff*100/prev >= 30
 }

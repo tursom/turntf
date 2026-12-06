@@ -194,7 +194,7 @@ func TestManagerResolveUserSessionsRecoversAfterTargetManagerRestart(t *testing.
 	}
 }
 
-func TestManagerAuthoritativeShardRepairsMissedPresenceDeltaWithinOneRotation(t *testing.T) {
+func TestManagerPresenceDigestRepairsMissedDeltaAcrossMultipleHops(t *testing.T) {
 	mgrA, _, mgrC := startLinearMeshManagers(t)
 	user := store.UserKey{NodeID: testNodeID(3), UserID: 4098}
 	registerTestLoggedInUser(mgrC, user, "repair-user")
@@ -218,10 +218,24 @@ func TestManagerAuthoritativeShardRepairsMissedPresenceDeltaWithinOneRotation(t 
 		t.Fatalf("expected simulated missed delta to leave no presence, got %+v", presence)
 	}
 
-	waitFor(t, time.Duration(onlinePresenceShardCount)*onlinePresenceRepairInterval+time.Second, func() bool {
+	decision, ok := mgrC.MeshRuntime().DescribeRoute(mgrA.cfg.NodeID, mesh.TrafficControlCritical)
+	if !ok || decision.NextHopNodeID == mgrA.cfg.NodeID {
+		t.Fatal("presence digest repair must exercise a multi-hop route")
+	}
+	mgrC.broadcastPresenceDigest()
+	waitFor(t, 5*time.Second, func() bool {
 		presence, queryErr := mgrA.QueryOnlineUserPresence(context.Background(), user)
 		return queryErr == nil && len(presence) == 1 && presence[0].ServingNodeID == mgrC.cfg.NodeID
 	})
+	waitFor(t, 2*time.Second, func() bool {
+		mgrC.mu.Lock()
+		defer mgrC.mu.Unlock()
+		return !mgrC.presenceFullSending[mgrA.cfg.NodeID]
+	})
+	stats := mgrC.meshStatusSnapshot().PresenceSync
+	if stats.DigestSent == 0 || stats.RepairRequestsReceived == 0 || stats.FullSent < onlinePresenceShardCount {
+		t.Fatalf("multi-hop repair did not use digest/request/full shards: %+v", stats)
+	}
 }
 
 func TestManagerPresencePropagationIncludesTransitNodeOrigin(t *testing.T) {

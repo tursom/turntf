@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -12,7 +14,71 @@ import (
 	"github.com/tursom/turntf/internal/clock"
 	internalproto "github.com/tursom/turntf/internal/proto"
 	"github.com/tursom/turntf/internal/store"
+	"google.golang.org/protobuf/proto"
 )
+
+const snapshotCleanMaxAge = time.Hour
+
+// 修复成功应用后才计一次持续不匹配；网络丢包仍由 session 请求退避处理。
+// 状态放在 peer 上，避免连接重建绕过熔断。
+type snapshotRepairFailure struct {
+	localSeq       int64
+	remoteProgress map[int64]uint64
+	remoteEpoch    uint64
+	failures       int
+	applied        bool
+	retryAt        time.Time
+	// 摘要由本状态持有，不能引用接收方可能复用的 protobuf/hash 切片。
+	// 到期和应用后用新构建的本地摘要核对，不能依赖反向摘要回执：
+	// 较小 ID 收到摘要时不会回执，单纯标脏会让较大 ID 的修复停住。
+	remoteDigest *internalproto.SnapshotPartitionDigest
+	session      *session
+}
+
+func (f *snapshotRepairFailure) deadline(sess *session, now time.Time) time.Time {
+	if f == nil || f.remoteDigest == nil {
+		return time.Time{}
+	}
+	if !f.retryAt.IsZero() {
+		return f.retryAt
+	}
+	// 连接更换后旧 session 的请求已不再由调度器重试。保留 peer 级熔断，
+	// 但将没有熔断期限的旧请求交给新连接重新核对和发起。
+	if f.session != sess {
+		return now
+	}
+	return time.Time{}
+}
+
+func (m *Manager) markPeriodicSnapshotDigests(now time.Time) {
+	if m.store == nil {
+		return
+	}
+	seq, err := m.store.LastEventSequence(context.Background())
+	if err != nil {
+		m.logWarn("snapshot_event_sequence_failed", err).Msg("cannot check clean snapshot baseline")
+		return
+	}
+	for _, sess := range m.meshPeerSessions() {
+		if m.cfg.NodeID >= sess.peerID {
+			continue
+		}
+		remote := sess.remoteOriginProgressSnapshot()
+		m.mu.Lock()
+		peer := m.peers[sess.peerID]
+		clean := peer != nil && peer.lastCleanSnapshotSession == sess &&
+			!peer.lastCleanSnapshotAt.IsZero() && now.Sub(peer.lastCleanSnapshotAt) < snapshotCleanMaxAge &&
+			peer.lastCleanSnapshotSeq == seq && peer.lastCleanSnapshotRevision == m.snapshotRevision && m.snapshotApplying == 0 &&
+			peer.lastCleanSnapshotGeneration == peer.snapshotDigestGeneration &&
+			maps.Equal(peer.lastCleanSnapshotRemote, remote) && !peer.snapshotDigestDirty &&
+			peer.lastCleanSnapshotRemoteEpoch == m.currentRuntimeEpochForNodeLocked(sess.peerID) &&
+			len(peer.snapshotRepairFailures) == 0 && !sess.hasPendingPulls() && !sess.hasSnapshotRequests()
+		m.mu.Unlock()
+		if !clean {
+			m.markSnapshotDigestDirty(sess.peerID, false)
+		}
+	}
+}
 
 // buildSnapshotDigestEnvelope 构建包含本地存储快照摘要的Envelope。
 // 摘要包含各分区的行数和哈希，用于快速比较节点间状态是否一致。
@@ -120,7 +186,28 @@ func (m *Manager) handleSnapshotDigest(sess *session, envelope *internalproto.En
 		Int("partition_count", len(digest.GetPartitions())).
 		Str("snapshot_version", digest.SnapshotVersion).
 		Msg("snapshot digest received")
+	// 较大 ID 用现有摘要回执，既让发起方保存清洁基线，也覆盖
+	// 只有本地持有的消息分区。较小 ID 不再回执，避免确认回环。
+	if m.cfg.NodeID > sess.peerID {
+		m.markSnapshotDigestDirty(sess.peerID, false)
+	}
 
+	// 摘要构建可能与复制或其他 peer 的快照合并并发；只有整个比较窗口
+	// 都没有事件或修复推进时才能建立清洁基线。
+	seqBefore, err := m.store.LastEventSequence(context.Background())
+	if err != nil {
+		return err
+	}
+	remoteBefore := sess.remoteOriginProgressSnapshot()
+	m.mu.Lock()
+	revisionBefore := m.snapshotRevision
+	remoteEpochBefore := m.currentRuntimeEpochForNodeLocked(sess.peerID)
+	var generationBefore uint64
+	if peer := m.peers[sess.peerID]; peer != nil {
+		peer.lastCleanSnapshotAt = time.Time{}
+		generationBefore = peer.snapshotDigestGeneration
+	}
+	m.mu.Unlock()
 	localDigest, err := m.store.BuildSnapshotDigest(context.Background(), m.snapshotProducerNodeIDs())
 	if err != nil {
 		return err
@@ -129,58 +216,15 @@ func (m *Manager) handleSnapshotDigest(sess *session, envelope *internalproto.En
 	// 将分区摘要转为map便于比较
 	local := snapshotDigestByPartition(localDigest.GetPartitions())
 	remote := snapshotDigestByPartition(digest.GetPartitions())
-	// 比较四个核心分区
-	remoteUsers, ok := remote[store.SnapshotUsersPartition]
-	if !ok {
-		return fmt.Errorf("snapshot digest missing %s partition", store.SnapshotUsersPartition)
-	}
-	if !snapshotPartitionDigestEqual(local[store.SnapshotUsersPartition], remoteUsers) {
-		m.logSessionEvent("snapshot_partition_mismatch", sess).
-			Str("partition", remoteUsers.Partition).
-			Stringer("kind", remoteUsers.Kind).
-			Uint64("row_count", remoteUsers.RowCount).
-			Msg("snapshot partition mismatch detected")
-		m.requestSnapshotPartition(sess, remoteUsers)
-		return nil
-	}
-	remoteAttachments, ok := remote[store.SnapshotAttachmentsPartition]
-	if !ok {
-		return fmt.Errorf("snapshot digest missing %s partition", store.SnapshotAttachmentsPartition)
-	}
-	if !snapshotPartitionDigestEqual(local[store.SnapshotAttachmentsPartition], remoteAttachments) {
-		m.logSessionEvent("snapshot_partition_mismatch", sess).
-			Str("partition", remoteAttachments.Partition).
-			Stringer("kind", remoteAttachments.Kind).
-			Uint64("row_count", remoteAttachments.RowCount).
-			Msg("snapshot partition mismatch detected")
-		m.requestSnapshotPartition(sess, remoteAttachments)
-		return nil
-	}
-	remoteLoginNames, ok := remote[store.SnapshotLoginNamesPartition]
-	if !ok {
-		return fmt.Errorf("snapshot digest missing %s partition", store.SnapshotLoginNamesPartition)
-	}
-	if !snapshotPartitionDigestEqual(local[store.SnapshotLoginNamesPartition], remoteLoginNames) {
-		m.logSessionEvent("snapshot_partition_mismatch", sess).
-			Str("partition", remoteLoginNames.Partition).
-			Stringer("kind", remoteLoginNames.Kind).
-			Uint64("row_count", remoteLoginNames.RowCount).
-			Msg("snapshot partition mismatch detected")
-		m.requestSnapshotPartition(sess, remoteLoginNames)
-		return nil
-	}
-	remoteMetadata, ok := remote[store.SnapshotUserMetadataPartition]
-	if !ok {
-		return fmt.Errorf("snapshot digest missing %s partition", store.SnapshotUserMetadataPartition)
-	}
-	if !snapshotPartitionDigestEqual(local[store.SnapshotUserMetadataPartition], remoteMetadata) {
-		m.logSessionEvent("snapshot_partition_mismatch", sess).
-			Str("partition", remoteMetadata.Partition).
-			Stringer("kind", remoteMetadata.Kind).
-			Uint64("row_count", remoteMetadata.RowCount).
-			Msg("snapshot partition mismatch detected")
-		m.requestSnapshotPartition(sess, remoteMetadata)
-		return nil
+	// 保留核心分区的依赖顺序：用户修复完成后再合并依赖用户的分区。
+	for _, partition := range []string{store.SnapshotUsersPartition, store.SnapshotAttachmentsPartition, store.SnapshotLoginNamesPartition, store.SnapshotUserMetadataPartition} {
+		remotePart, ok := remote[partition]
+		if !ok {
+			return fmt.Errorf("snapshot digest missing %s partition", partition)
+		}
+		if m.snapshotPartitionMismatch(sess, local[partition], remotePart) {
+			return nil
+		}
 	}
 	// 仅当消息窗口大小相同时比较消息分区
 	if sess.remoteMessageWindowSize != m.cfg.MessageWindowSize {
@@ -205,20 +249,45 @@ func (m *Manager) handleSnapshotDigest(sess *session, envelope *internalproto.En
 	}
 	sort.Strings(partitions)
 
+	matched := true
 	for _, partition := range partitions {
 		remotePartition := remote[partition]
 		if remotePartition.Kind != internalproto.SnapshotPartitionKind_SNAPSHOT_PARTITION_KIND_MESSAGES {
 			return fmt.Errorf("snapshot digest partition %s has unsupported kind %s", partition, remotePartition.Kind)
 		}
-		if !snapshotPartitionDigestEqual(local[partition], remotePartition) {
-			m.logSessionEvent("snapshot_partition_mismatch", sess).
-				Str("partition", remotePartition.Partition).
-				Stringer("kind", remotePartition.Kind).
-				Uint64("row_count", remotePartition.RowCount).
-				Msg("snapshot partition mismatch detected")
-			m.requestSnapshotPartition(sess, remotePartition)
+		if m.snapshotPartitionMismatch(sess, local[partition], remotePartition) {
+			matched = false
 		}
 	}
+	// 对端缺少本地分区也不能视为全量一致，等待反向核对修复。
+	for partition := range local {
+		if remote[partition] == nil {
+			matched = false
+		}
+	}
+	if !matched {
+		return nil
+	}
+	seqAfter, err := m.store.LastEventSequence(context.Background())
+	if err != nil {
+		return err
+	}
+	remoteAfter := sess.remoteOriginProgressSnapshot()
+	m.mu.Lock()
+	peer := m.peers[sess.peerID]
+	if peer != nil && peer.active == sess && seqBefore == seqAfter &&
+		revisionBefore == m.snapshotRevision && m.snapshotApplying == 0 && generationBefore == peer.snapshotDigestGeneration &&
+		remoteEpochBefore == m.currentRuntimeEpochForNodeLocked(sess.peerID) &&
+		maps.Equal(remoteBefore, remoteAfter) && !sess.hasPendingPulls() && !sess.hasSnapshotRequests() {
+		peer.lastCleanSnapshotSeq = seqAfter
+		peer.lastCleanSnapshotAt = time.Now()
+		peer.lastCleanSnapshotRemote = remoteAfter
+		peer.lastCleanSnapshotRemoteEpoch = remoteEpochBefore
+		peer.lastCleanSnapshotRevision = revisionBefore
+		peer.lastCleanSnapshotGeneration = generationBefore
+		peer.lastCleanSnapshotSession = sess
+	}
+	m.mu.Unlock()
 	return nil
 }
 
@@ -309,8 +378,21 @@ func (m *Manager) handleSnapshotChunk(sess *session, envelope *internalproto.Env
 			return fmt.Errorf("snapshot chunk %s max hlc %s exceeds local wall time %d by more than %dms", chunk.Partition, maxTimestamp, m.clock.WallTimeMs(), m.cfg.MaxClockSkewMs)
 		}
 	}
-	if err := m.store.ApplySnapshotChunk(context.Background(), chunk); err != nil {
-		return err
+	m.mu.Lock()
+	m.snapshotRevision++
+	m.snapshotApplying++
+	m.mu.Unlock()
+	applyErr := m.store.ApplySnapshotChunk(context.Background(), chunk)
+	m.mu.Lock()
+	m.snapshotRevision++
+	m.snapshotApplying--
+	m.mu.Unlock()
+	if applyErr != nil {
+		return applyErr
+	}
+	if err := m.noteSnapshotRepairApplied(sess, chunk.Partition, token != 0); err != nil {
+		// 数据已经提交；进度读取失败时禁用当前熔断基线，不能让请求永久在途。
+		m.logSessionWarn("snapshot_repair_progress_failed", sess, err).Msg("cannot record snapshot repair progress")
 	}
 	applied = true
 	m.logSessionEvent("snapshot_chunk_applied", sess).
@@ -323,12 +405,13 @@ func (m *Manager) handleSnapshotChunk(sess *session, envelope *internalproto.Env
 }
 
 // requestSnapshotPartition 向对等节点请求快照分区的完整数据。
-func (m *Manager) requestSnapshotPartition(sess *session, partition *internalproto.SnapshotPartitionDigest) {
+// 返回是否已有 session 请求状态接管超时和丢包重试。
+func (m *Manager) requestSnapshotPartition(sess *session, partition *internalproto.SnapshotPartitionDigest) bool {
 	if partition == nil {
-		return
+		return false
 	}
 	if strings.TrimSpace(partition.Partition) == "" {
-		return
+		return false
 	}
 	m.mu.Lock()
 	if err := m.allowSnapshotTrafficForSessionLocked(sess); err != nil {
@@ -336,14 +419,15 @@ func (m *Manager) requestSnapshotPartition(sess *session, partition *internalpro
 		m.logSessionWarn("snapshot_partition_request_skipped_by_clock", sess, nil).
 			Str("reason", err.Error()).
 			Msg("skipping snapshot partition request due to clock protection")
-		return
+		return false
 	}
 	m.mu.Unlock()
 	token, ok := sess.beginSnapshotRequestAt(partition.Partition, partition.Kind, time.Now())
 	if !ok {
-		return
+		return sess.snapshotRequestToken(partition.Partition) != 0
 	}
 	m.sendSnapshotPartitionRequest(sess, snapshotRequestAttempt{partition: partition.Partition, kind: partition.Kind, token: token})
+	return true
 }
 
 // sendSnapshotPartitionRequest is shared by the initial request and retries.
@@ -403,6 +487,12 @@ func (m *Manager) requestSnapshotRepairForOrigin(sess *session, originNodeID int
 	if sess == nil || originNodeID <= 0 {
 		return
 	}
+	// 明确的保留窗口缺口必须立即修复，不沿用旧内容不匹配熔断。
+	m.mu.Lock()
+	if peer := m.peers[sess.peerID]; peer != nil {
+		peer.snapshotRepairFailures = nil
+	}
+	m.mu.Unlock()
 	m.markSnapshotDigestDirty(sess.peerID, snapshotDigestImmediateAfterRepair)
 	partitions := []*internalproto.SnapshotPartitionDigest{
 		{
@@ -430,6 +520,184 @@ func (m *Manager) requestSnapshotRepairForOrigin(sess *session, originNodeID int
 	}
 	for _, partition := range partitions {
 		m.requestSnapshotPartition(sess, partition)
+	}
+}
+
+func snapshotRepairDelay(failures int) time.Duration {
+	delays := [...]time.Duration{time.Minute, 2 * time.Minute, 5 * time.Minute, 15 * time.Minute, 30 * time.Minute}
+	return delays[min(max(failures-3, 0), len(delays)-1)]
+}
+
+// snapshotPartitionMismatch 返回内容是否不同；被熔断的不同分区也不能
+// 标为清洁。只有成功应用一次修复后仍不一致才增加失败次数。
+func (m *Manager) snapshotPartitionMismatch(sess *session, local, remote *internalproto.SnapshotPartitionDigest) bool {
+	return m.snapshotPartitionMismatchAt(sess, local, remote, time.Now())
+}
+
+func (m *Manager) snapshotPartitionMismatchAt(sess *session, local, remote *internalproto.SnapshotPartitionDigest, now time.Time) bool {
+	if snapshotPartitionDigestEqual(local, remote) {
+		m.mu.Lock()
+		if peer := m.peers[sess.peerID]; peer != nil && peer.active == sess {
+			delete(peer.snapshotRepairFailures, remote.Partition)
+			m.signalSnapshotWork()
+		}
+		m.mu.Unlock()
+		return false
+	}
+	m.logSessionEvent("snapshot_partition_mismatch", sess).
+		Str("partition", remote.Partition).Stringer("kind", remote.Kind).
+		Uint64("row_count", remote.RowCount).Msg("snapshot partition mismatch detected")
+	seq, err := m.store.LastEventSequence(context.Background())
+	if err != nil {
+		return true
+	}
+	progress := sess.remoteOriginProgressSnapshot()
+	m.mu.Lock()
+	peer := m.peers[sess.peerID]
+	if peer == nil || peer.active != sess {
+		m.mu.Unlock()
+		return true
+	}
+	peer.lastCleanSnapshotAt = time.Time{}
+	if peer.snapshotRepairFailures == nil {
+		peer.snapshotRepairFailures = make(map[string]*snapshotRepairFailure)
+	}
+	state := peer.snapshotRepairFailures[remote.Partition]
+	remoteEpoch := m.currentRuntimeEpochForNodeLocked(sess.peerID)
+	if state == nil || state.localSeq != seq || state.remoteEpoch != remoteEpoch || !maps.Equal(state.remoteProgress, progress) {
+		state = &snapshotRepairFailure{localSeq: seq, remoteProgress: progress, remoteEpoch: remoteEpoch}
+		peer.snapshotRepairFailures[remote.Partition] = state
+	}
+	state.remoteDigest = proto.Clone(remote).(*internalproto.SnapshotPartitionDigest)
+	state.session = sess
+	tripped := false
+	if state.applied {
+		state.applied = false
+		state.retryAt = time.Time{}
+		state.failures++
+		if state.failures >= 3 {
+			state.retryAt = now.Add(snapshotRepairDelay(state.failures))
+			tripped = true
+		}
+	}
+	retryAt, failures := state.retryAt, state.failures
+	m.signalSnapshotWork()
+	m.mu.Unlock()
+	if tripped {
+		var localRows uint64
+		var localHash []byte
+		if local != nil {
+			localRows, localHash = local.RowCount, local.Hash
+		}
+		m.logSessionWarn("snapshot_repair_circuit_open", sess, nil).
+			Int64("peer_id", sess.peerID).Str("partition", remote.Partition).Int("failures", failures).
+			Uint64("local_rows", localRows).Uint64("remote_rows", remote.RowCount).
+			Str("local_hash_prefix", fmt.Sprintf("%x", localHash[:min(8, len(localHash))])).
+			Str("remote_hash_prefix", fmt.Sprintf("%x", remote.Hash[:min(8, len(remote.Hash))])).
+			Time("retry_at", retryAt).Msg("snapshot repair still mismatches after application; backing off automatic repair")
+	}
+	if !now.Before(retryAt) {
+		if m.requestSnapshotPartition(sess, remote) {
+			m.mu.Lock()
+			// 请求超时/丢包改由 session 请求调度器接管，不能留下过期的
+			// 熔断期限反复唤醒；也不能清除并发核对产生的新熔断。
+			if peer.active == sess && peer.snapshotRepairFailures[remote.Partition] == state && state.retryAt.Equal(retryAt) {
+				state.retryAt = time.Time{}
+			}
+			m.mu.Unlock()
+		}
+	}
+	return true
+}
+
+func (m *Manager) noteSnapshotRepairApplied(sess *session, partition string, requested bool) error {
+	seq, err := m.store.LastEventSequence(context.Background())
+	progress := sess.remoteOriginProgressSnapshot()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	peer := m.peers[sess.peerID]
+	if peer == nil || peer.active != sess {
+		return err
+	}
+	peer.lastCleanSnapshotAt = time.Time{}
+	state := peer.snapshotRepairFailures[partition]
+	if !requested || err != nil {
+		// 无请求的有效快照可用作手动修复，清除此前的自动熔断。
+		delete(peer.snapshotRepairFailures, partition)
+		return err
+	}
+	remoteEpoch := m.currentRuntimeEpochForNodeLocked(sess.peerID)
+	if state == nil || state.localSeq != seq || state.remoteEpoch != remoteEpoch || !maps.Equal(state.remoteProgress, progress) {
+		var remoteDigest *internalproto.SnapshotPartitionDigest
+		if state != nil {
+			remoteDigest = state.remoteDigest
+		}
+		state = &snapshotRepairFailure{localSeq: seq, remoteProgress: progress, remoteEpoch: remoteEpoch, remoteDigest: remoteDigest}
+		if peer.snapshotRepairFailures == nil {
+			peer.snapshotRepairFailures = make(map[string]*snapshotRepairFailure)
+		}
+		peer.snapshotRepairFailures[partition] = state
+	}
+	state.applied = true
+	state.session = sess
+	// 应用后也必须自行核对，不能等到下一个周期摘要才推进失败计数。
+	state.retryAt = time.Now()
+	m.signalSnapshotWork()
+	return nil
+}
+
+// retrySnapshotRepairs 用最近一次收到的远端分区摘要与当前本地状态比较。
+// 保留核心分区依赖顺序；pull/分区请求完成时会唤醒循环，阻塞期间不轮询。
+func (m *Manager) retrySnapshotRepairs(sess *session, now time.Time) {
+	if sess.hasPendingPulls() || sess.hasSnapshotRequests() {
+		return
+	}
+	m.mu.Lock()
+	peer := m.peers[sess.peerID]
+	if peer == nil || peer.active != sess || m.allowSnapshotTrafficForSessionLocked(sess) != nil {
+		m.mu.Unlock()
+		return
+	}
+	due := make(map[string]*snapshotRepairFailure)
+	remote := make(map[string]*internalproto.SnapshotPartitionDigest)
+	for partition, state := range peer.snapshotRepairFailures {
+		if deadline := state.deadline(sess, now); !deadline.IsZero() && !now.Before(deadline) {
+			due[partition], remote[partition] = state, state.remoteDigest
+		}
+	}
+	m.mu.Unlock()
+	if len(due) == 0 {
+		return
+	}
+	digest, err := m.store.BuildSnapshotDigest(context.Background(), m.snapshotProducerNodeIDs())
+	if err != nil {
+		m.logSessionWarn("snapshot_repair_digest_failed", sess, err).Msg("cannot recheck snapshot repair")
+		return
+	}
+	local := snapshotDigestByPartition(digest.GetPartitions())
+	core := []string{store.SnapshotUsersPartition, store.SnapshotAttachmentsPartition, store.SnapshotLoginNamesPartition, store.SnapshotUserMetadataPartition}
+	partitions := make([]string, 0, len(due))
+	for partition := range due {
+		if !slices.Contains(core, partition) {
+			partitions = append(partitions, partition)
+		}
+	}
+	sort.Strings(partitions)
+	for _, partition := range append(core, partitions...) {
+		state := due[partition]
+		if state == nil {
+			continue
+		}
+		m.mu.Lock()
+		current := peer.active == sess && peer.snapshotRepairFailures[partition] == state && state.remoteDigest == remote[partition]
+		if current && remote[partition].Kind == internalproto.SnapshotPartitionKind_SNAPSHOT_PARTITION_KIND_MESSAGES && sess.remoteMessageWindowSize != m.cfg.MessageWindowSize {
+			delete(peer.snapshotRepairFailures, partition)
+			current = false
+		}
+		m.mu.Unlock()
+		if current && m.snapshotPartitionMismatchAt(sess, local[partition], remote[partition], now) && slices.Contains(core, partition) {
+			return
+		}
 	}
 }
 
@@ -520,6 +788,7 @@ func (m *Manager) flushSnapshotDigestsDue(now time.Time) {
 			continue
 		}
 		m.retrySnapshotPartitions(item.sess, now)
+		m.retrySnapshotRepairs(item.sess, now)
 		if !item.dirty || item.sess.hasPendingPulls() || item.sess.hasSnapshotRequests() {
 			continue
 		}

@@ -17,6 +17,10 @@ type NodeOptions struct {
 	LogStore      raft.LogStore
 	StableStore   raft.StableStore
 	SnapshotStore raft.SnapshotStore
+	// 零值保留 raft.DefaultConfig 的超时，生产集群由上层显式传入。
+	HeartbeatTimeout   time.Duration
+	ElectionTimeout    time.Duration
+	LeaderLeaseTimeout time.Duration
 }
 
 type Node struct {
@@ -41,6 +45,15 @@ func NewNode(opts NodeOptions) (*Node, error) {
 		opts.SnapshotStore = raft.NewInmemSnapshotStore()
 	}
 	cfg := raft.DefaultConfig()
+	if opts.HeartbeatTimeout > 0 {
+		cfg.HeartbeatTimeout = opts.HeartbeatTimeout
+	}
+	if opts.ElectionTimeout > 0 {
+		cfg.ElectionTimeout = opts.ElectionTimeout
+	}
+	if opts.LeaderLeaseTimeout > 0 {
+		cfg.LeaderLeaseTimeout = opts.LeaderLeaseTimeout
+	}
 	cfg.LocalID = opts.ID
 	cfg.ProtocolVersion = raft.ProtocolVersionMax
 	cfg.PreVoteDisabled = false

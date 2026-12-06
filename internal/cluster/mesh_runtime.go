@@ -408,6 +408,9 @@ func (m *Manager) observeMeshAdjacency(observation mesh.AdjacencyObservation) {
 		}
 	}
 	m.mu.Unlock()
+	if observation.Established || prevDirectAdjacencyCount > 0 || len(failedSnapshots) > 0 {
+		m.wakeMembershipLoop()
+	}
 	if observation.Established {
 		m.meshPeerSession(observation.RemoteNodeID)
 	}

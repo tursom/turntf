@@ -52,13 +52,20 @@ func (m *Manager) nextSnapshotWorkDeadline(now time.Time) time.Time {
 		immediate bool
 		lastSent  time.Time
 		lastQueue time.Time
+		repairAt  time.Time
 	}
 	m.mu.Lock()
 	candidates := make([]candidate, 0, len(m.peers))
 	for _, peer := range m.peers {
 		if peer != nil && peer.active != nil && m.allowSnapshotTrafficForSessionLocked(peer.active) == nil {
+			var repairAt time.Time
+			for _, state := range peer.snapshotRepairFailures {
+				if deadline := state.deadline(peer.active, now); !deadline.IsZero() && (repairAt.IsZero() || deadline.Before(repairAt)) {
+					repairAt = deadline
+				}
+			}
 			candidates = append(candidates, candidate{peer.active, peer.snapshotDigestDirty,
-				peer.snapshotDigestImmediate, peer.lastSnapshotDigestAt, peer.lastSnapshotDigestQueuedAt})
+				peer.snapshotDigestImmediate, peer.lastSnapshotDigestAt, peer.lastSnapshotDigestQueuedAt, repairAt})
 		}
 	}
 	m.mu.Unlock()
@@ -84,6 +91,9 @@ func (m *Manager) nextSnapshotWorkDeadline(now time.Time) time.Time {
 			if request != nil {
 				consider(request.retryAt)
 			}
+		}
+		if !item.repairAt.IsZero() && len(s.pendingPulls) == 0 && len(s.pendingSnapshotParts) == 0 {
+			consider(item.repairAt)
 		}
 		if item.dirty && len(s.pendingPulls) == 0 && len(s.pendingSnapshotParts) == 0 {
 			deadline := now

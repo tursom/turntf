@@ -34,7 +34,7 @@ func TestEnvelopeSendAccountingBranches(t *testing.T) {
 	}{
 		{"stream", testStreamEnvelope(), true, true},
 		{"forwarded", &ClusterEnvelope{Body: &ClusterEnvelope_ForwardedPacket{ForwardedPacket: &ForwardedPacket{PacketId: 1}}}, true, true},
-		{"control", &ClusterEnvelope{Body: &ClusterEnvelope_PullRequest{PullRequest: &PullRequest{OriginNodeId: 2}}}, true, false},
+		{"control", &ClusterEnvelope{Body: &ClusterEnvelope_PullRequest{PullRequest: &PullRequest{OriginNodeId: 2}}}, true, true},
 		{"hello", &ClusterEnvelope{Body: &ClusterEnvelope_NodeHello{NodeHello: &NodeHello{NodeId: 2}}}, false, false},
 		{"topology", &ClusterEnvelope{Body: &ClusterEnvelope_TopologyUpdate{TopologyUpdate: &TopologyUpdate{OriginNodeId: 2}}}, false, false},
 		{"ping", &ClusterEnvelope{Body: &ClusterEnvelope_TimeSyncRequest{TimeSyncRequest: &TimeSyncRequest{RequestId: 1}}}, false, false},

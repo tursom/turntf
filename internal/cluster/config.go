@@ -72,12 +72,15 @@ type ZeroMQCurveConfig struct {
 
 // KVConsensusConfig controls the explicit Raft membership for the CP KV group.
 type KVConsensusConfig struct {
-	Enabled   bool
-	GroupID   string
-	DataDir   string
-	Bootstrap bool
-	Voters    []string
-	Learners  []string
+	Enabled              bool
+	GroupID              string
+	DataDir              string
+	Bootstrap            bool
+	Voters               []string
+	Learners             []string
+	HeartbeatTimeoutMs   int64
+	ElectionTimeoutMs    int64
+	LeaderLeaseTimeoutMs int64
 }
 
 // 零值字段将在WithDefaults和Validate过程中填充为合理的默认值。
@@ -143,6 +146,12 @@ const DefaultClockRejectAfterSkewSamples = 3
 const DefaultClockRecoverAfterHealthySamples = 2
 const DefaultLibP2PPrivateKeyPath = "./data/libp2p.key"
 
+const (
+	DefaultKVHeartbeatTimeoutMs   int64 = 6000
+	DefaultKVElectionTimeoutMs    int64 = 6000
+	DefaultKVLeaderLeaseTimeoutMs int64 = 3000
+)
+
 // ZeroMQ安全模式常量。
 const (
 	ZeroMQSecurityNone  = "none"
@@ -151,6 +160,17 @@ const (
 
 // WithDefaults 返回填充了所有零值字段默认值的Config副本。
 func (c Config) WithDefaults() Config {
+	if c.KVConsensus.Enabled {
+		if c.KVConsensus.HeartbeatTimeoutMs == 0 {
+			c.KVConsensus.HeartbeatTimeoutMs = DefaultKVHeartbeatTimeoutMs
+		}
+		if c.KVConsensus.ElectionTimeoutMs == 0 {
+			c.KVConsensus.ElectionTimeoutMs = DefaultKVElectionTimeoutMs
+		}
+		if c.KVConsensus.LeaderLeaseTimeoutMs == 0 {
+			c.KVConsensus.LeaderLeaseTimeoutMs = DefaultKVLeaderLeaseTimeoutMs
+		}
+	}
 	c.TCPMTLS = c.TCPMTLS.withDefaults()
 	c.Forwarding = c.Forwarding.withDefaults()
 	if c.ZeroMQ.ForwardingEnabled == nil {
